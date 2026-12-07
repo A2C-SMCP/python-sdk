@@ -991,6 +991,9 @@ class MCPServerManager:
                     _bump_active_client_generation(self._active_client_generations, bundle_id)
                     # 出册即撤销「已连接」状态：materialize 失败时状态面不得仍显示 CONNECTED。
                     self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
+                    # #317：兜底发一次幂等 UNAVAILABLE（标孤儿）——传输 EOF 可能尚未跑完状态机迁移，
+                    # 不能依赖 stale client 的 adisconnect 一定触发回调。
+                    self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.UNAVAILABLE)
                     stale_client = existing
 
                 # §5.13（#192，对齐 rust start_client_by_id_materialized）：从 stopped 实际启动 → 从 **raw 声明店**
@@ -2739,7 +2742,7 @@ class MCPServerManager:
 
         与 :meth:`list_skill_resources` 的差异：后者只返回 pairs（旧签名/旧语义逐字保留）；本方法额外
         返回每个来源的 :class:`SkillEnumerationStatus` 与枚举时的 ``(client, generation)`` token，供
-        Computer 做 per-source 孤儿对账与代际守卫。
+        Computer 做 per-source 对账（成功列表缺席→移除；失败→保留）与代际守卫。
 
         不阻塞 / Non-blocking wrt state lock: 只做 ``_active_clients`` 快照，RPC 在锁外；单个来源的
         完整翻页受 :data:`_SKILL_LIST_SOURCE_TIMEOUT` 上界约束，超时/翻页上限**丢弃该来源的 partial

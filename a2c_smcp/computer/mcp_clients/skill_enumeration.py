@@ -20,11 +20,16 @@ MCP 源 ``skill://`` 枚举结果（#317 / mirror rust-sdk#308）。
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from mcp.types import Resource
+
+from a2c_smcp.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 class SkillEnumerationStatus(StrEnum):
@@ -87,9 +92,25 @@ class SkillResourceEnumeration:
         Fallback keeps external duck-typed managers (and their legacy full-reconcile semantics) working:
         ``detailed=False`` tells the caller not to apply per-source authoritative rules.
         """
-        if hasattr(manager, "enumerate_skill_resources"):
-            result: SkillResourceEnumeration = await manager.enumerate_skill_resources(bundle_id)
-            return result
+        # 能力探测用 callable + 返回值校验（而非裸 hasattr）：spec'd MagicMock 的方法虽存在但
+        # 不可 await / 返回非预期类型，不得被当作 detailed manager（🟡10）。
+        enumerate_fn = getattr(manager, "enumerate_skill_resources", None)
+        if callable(enumerate_fn):
+            candidate = enumerate_fn(bundle_id)
+            if inspect.isawaitable(candidate):
+                result = await candidate
+                if isinstance(result, SkillResourceEnumeration):
+                    return result
+                logger.warning(
+                    "enumerate_skill_resources returned %s, expected SkillResourceEnumeration; "
+                    "falling back to list_skill_resources",
+                    type(result).__name__,
+                )
+            else:
+                logger.warning(
+                    "enumerate_skill_resources is not awaitable on %s; falling back to list_skill_resources",
+                    type(manager).__name__,
+                )
         pairs = await manager.list_skill_resources(bundle_id)
         sources: dict[str, SkillSourceEnumeration] = {}
         for bid, _ in pairs:

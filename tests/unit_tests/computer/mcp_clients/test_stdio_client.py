@@ -10,7 +10,7 @@ import pytest
 from mcp import StdioServerParameters
 from polyfactory.factories.pydantic_factory import ModelFactory
 
-from a2c_smcp.computer.mcp_clients.stdio_client import StdioMCPClient
+from a2c_smcp.computer.mcp_clients.stdio_client import StdioMCPClient, _EOFWatchReceiveStream
 
 
 @pytest.mark.asyncio
@@ -40,8 +40,13 @@ async def test_abefore_connect_and_on_enter_connected():
         client._aexit_stack.enter_async_context = AsyncMock(side_effect=[(mock_stdout, mock_stdin), mock_session])
         # 调用 abefore_connect
         await client.aconnect()
-        # 断言 ClientSession 被正确初始化
-        mock_cs.assert_called_once_with(mock_stdout, mock_stdin, message_handler=None)
+        # 断言 ClientSession 被正确初始化（#317：read stream 被 EOF tap 包裹）
+        mock_cs.assert_called_once()
+        call_args = mock_cs.call_args
+        assert isinstance(call_args.args[0], _EOFWatchReceiveStream), "read stream 必须带 EOF tap"
+        assert call_args.args[0]._inner is mock_stdout
+        assert call_args.args[1] is mock_stdin
+        assert call_args.kwargs == {"message_handler": None}
         # 断言 initialize 被调用
         mock_initialize.assert_awaited()
         # 断言 client._async_session 设置正确

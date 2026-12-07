@@ -52,9 +52,7 @@ async def _booted_computer(tmp_path: Path) -> AsyncIterator[Computer]:
     await manager.astart_all()
 
     comp = Computer(name="comp-fastmcp-itest", skill_home=tmp_path / "home", auto_connect=False, auto_reconnect=False)
-    comp.mcp_manager = manager  # type: ignore[assignment]
-    comp._skill_home = tmp_path / "home"
-    comp._skill_home.mkdir(parents=True, exist_ok=True)
+    comp.attach_mcp_manager(manager)
     try:
         yield comp
     finally:
@@ -139,8 +137,7 @@ async def _lifecycle_computer(tmp_path: Path) -> AsyncIterator[tuple[Computer, M
         auto_connect=False,
         auto_reconnect=False,
     )
-    comp._skill_home = home
-    comp.attach_mcp_manager(manager)
+    comp.attach_mcp_manager(manager)  # 公共路径：解析 SKILL Home + 安装 lifecycle callback
     await manager.ainitialize([cfg])
     try:
         yield comp, manager
@@ -204,15 +201,14 @@ async def test_mf06_keepalive_death_orphans_then_start_recovers(tmp_path: Path) 
         for pid in pids:
             os.kill(pid, signal.SIGKILL)
 
-        # 上游 mcp stdio reader 在 EOF 时**正常返回**、不会取消 host task（本机实测 macOS；anyio
-        # task group 不因单任务正常结束而 cancel 其余），故 keep-alive 不会被动收敛。这里显式触发
-        # 与收敛任务相同的状态机迁移（connected → error），再断言孤儿链路。
-        await client.aerror()
+        # #317：真实 kill → stdio read stream EOF → stdio client 的 EOF tap 驱动状态机收敛到 error
+        # （不得依赖测试手工 aerror）。等待收敛后断言孤儿链路与 start-on-dead 重连。
         for _ in range(200):
             if getattr(client, "state", None) == "error":
                 break
             await asyncio.sleep(0.05)
-        assert client.state == "error", "状态机应已收敛到 error"
+        assert client.state == "error", "真实子进程退出应收敛到 error"
+        assert client.is_session_usable is False, "死者不得再被判为可用"
 
         assert comp.get_skills() == [], "keepalive 死亡 → 该 source 技能孤儿（get_skills 排除）"
         assert comp.skill_registry.is_orphan(_EXPECTED_SKILL)

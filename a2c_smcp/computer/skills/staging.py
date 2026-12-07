@@ -387,6 +387,11 @@ def _content_bytes(content: TextResourceContents | BlobResourceContents) -> byte
     return base64.b64decode(content.blob)
 
 
+# #317：单子资源 ``resources/read`` 的上界。MCP ClientSession 无读超时——一个挂死的 server
+# 不能永久占住刷新单飞锁（验收「不出现永久阻塞」）。超时按物化失败处理：只删临时目录。
+_MATERIALIZE_READ_TIMEOUT = 30.0
+
+
 async def _materialize_resources(
     read_resource: Callable[[str], Awaitable[ReadResourceResult]],
     root_uri: str,
@@ -403,7 +408,7 @@ async def _materialize_resources(
         if not rel:
             continue
         target = _resolved_member_target(dest, rel)
-        result = await read_resource(sub_uri)
+        result = await asyncio.wait_for(read_resource(sub_uri), timeout=_MATERIALIZE_READ_TIMEOUT)
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("wb") as out:
             for content in result.contents:

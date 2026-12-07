@@ -121,9 +121,8 @@ def _mounted(uri: str, src: Path) -> Resource:
 
 
 def _computer(tmp_path: Path) -> Computer:
-    comp = Computer(name="comp-317", auto_connect=False, auto_reconnect=False)
-    comp._skill_home = tmp_path / "home"
-    comp._skill_home.mkdir(parents=True, exist_ok=True)
+    comp = Computer(name="comp-317", skill_home=tmp_path / "home", auto_connect=False, auto_reconnect=False)
+    assert comp.skill_home == (tmp_path / "home").resolve(), "公共路径解析 SKILL Home"
     return comp
 
 
@@ -195,6 +194,27 @@ async def test_eager_start_notifies_even_without_change(
     assert dummy_client is not None  # weakref 强引用保持到断言之后
     assert comp.skill_registry.revision == first_revision
     assert notified, "eager 成功枚举即使集合未变也必须发 update_skills"
+
+
+@pytest.mark.asyncio
+async def test_restage_entry_notifies_on_eager_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """🟡3：`_restage_mcp_skills` 消费 eager force 后必须把 outcome.notify 转 mark_dirty（boot/调用方）。"""
+    comp = _computer(tmp_path)
+    dummy_client = type("_DummyClient", (), {})()
+    comp.socketio_client = dummy_client  # type: ignore[assignment]
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    comp._skill_force_notify.add("a")
+    notified = _spy_notify(comp, monkeypatch)
+
+    await comp._restage_mcp_skills()
+
+    assert dummy_client is not None
+    assert notified, "eager force 在 _restage 入口也必须触发通知"
 
 
 @pytest.mark.asyncio
@@ -484,6 +504,35 @@ async def test_shutdown_stops_scheduling_and_notifications(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
+async def test_attach_mcp_manager_unbinds_previous_and_resolves_home(tmp_path: Path) -> None:
+    """attach：解绑旧 manager 的 lifecycle callback + 未解析 SKILL Home 时按公共路径解析。"""
+
+    class _ManagerStub:
+        def __init__(self) -> None:
+            self.callback: object = "unset"
+
+        def set_client_lifecycle_callback(self, cb: object) -> None:
+            self.callback = cb
+
+        def has_usable_client(self, bundle_id: str) -> bool:
+            return False
+
+    comp = Computer(
+        name="comp-attach", skill_home=tmp_path / "home", auto_connect=False, auto_reconnect=False
+    )
+    assert comp._skill_home is None
+    m1, m2 = _ManagerStub(), _ManagerStub()
+
+    comp.attach_mcp_manager(m1)  # type: ignore[arg-type]
+    assert comp._skill_home == (tmp_path / "home").resolve(), "attach 应解析 SKILL Home"
+    assert callable(m1.callback)
+
+    comp.attach_mcp_manager(m2)  # type: ignore[arg-type]
+    assert m1.callback is None, "旧 manager 的 lifecycle callback 应被解绑"
+    assert callable(m2.callback)
+
+
+@pytest.mark.asyncio
 async def test_multi_computer_isolation(tmp_path: Path) -> None:
     comp_a = _computer(tmp_path / "ca")
     comp_b = _computer(tmp_path / "cb")
@@ -670,6 +719,50 @@ async def test_full_restage_does_not_touch_sources_absent_from_snapshot(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_lazy_timeout_response_not_rewritten_by_later_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超时返回当前集合；later 完成轮只影响后续读取（已返回集合不被反向改写），且完成轮必发通知。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+    notified = _spy_notify(comp, monkeypatch)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    empty_listing = _listing([], statuses={"a": SkillEnumerationStatus.OK}, tokens={"a": token})
+
+    class _SlowManager(_DetailedManager):
+        async def enumerate_skill_resources(self, bundle_id: str | None = None) -> SkillResourceEnumeration:
+            self.enumerate_calls.append(bundle_id)
+            started.set()
+            await release.wait()
+            return empty_listing
+
+    slow = _SlowManager()
+    slow.set_source("a", pairs=[], token=token)
+    comp.mcp_manager = slow  # type: ignore[assignment]
+    comp._skill_discovered_tokens.clear()  # 强制 lazy 触发
+
+    await comp.aensure_skills_discovered(timeout=0.05)
+    assert started.is_set()
+    captured = [s["name"] for s in comp.get_skills()]
+    assert captured == ["mcp:a:demo"], "超时应返回当前活跃集合（不清空既有 refs）"
+
+    release.set()
+    await _settle(comp)
+
+    assert captured == ["mcp:a:demo"], "已返回的集合不得被 later 完成反向改写"
+    assert comp.get_skills() == [], "后续读取看到完成轮的移除结果"
+    assert notified, "完成轮即使只做移除也必须补发 update_skills"
+
+
+@pytest.mark.asyncio
 async def test_removed_skill_not_restored_on_reconnect(tmp_path: Path) -> None:
     """成功全量列表缺席 → 移除；后续重连（成功列表仍缺席）不恢复；重新出现在成功列表才重装。"""
     comp = _computer(tmp_path)
@@ -716,6 +809,77 @@ async def test_successful_list_removes_orphaned_entry_too(tmp_path: Path) -> Non
     comp._on_mcp_client_lifecycle("a", "started")
     await _settle(comp)
     assert "mcp:a:demo" not in comp.skill_registry
+
+
+@pytest.mark.asyncio
+async def test_stale_skills_cache_does_not_block_reinstalling_readded_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """🔴2 回归锁：lifecycle/lazy 移除不回写旧缓存时，同 client 重新声明 + list_changed 仍须重装。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+
+    # 成功列表移除 → unregister；刷新入口必须把缓存同步为 Registry 真值（不再含该 URI）
+    mgr.set_source("a", pairs=[], token=token)
+    await comp._restage_mcp_skills()
+    assert "mcp:a:demo" not in comp.skill_registry
+    assert "skill://a/demo" not in comp._skills_cache
+
+    # 人为制造陈旧缓存（原 bug 条件）+ 同 client 重新声明 + list_changed → 不得集合相等短路
+    comp._skills_cache = {"skill://a/demo"}
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+
+    async def _same_refs() -> set[str]:
+        return {"skill://a/demo"}
+
+    comp._acollect_skill_refs = _same_refs  # type: ignore[method-assign]
+    _spy_notify(comp, monkeypatch)
+
+    await comp._on_resource_list_changed_skills()
+
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "陈旧缓存不得让重新声明被短路"
+
+
+@pytest.mark.asyncio
+async def test_partial_failure_round_still_notifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """🟡7：刷新轮中途异常也可能已产生部分 registry 变更 → 仍须补发通知。"""
+    import a2c_smcp.computer.computer as computer_mod
+
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+
+    async def _boom(*args: object, **kwargs: object) -> object:
+        comp.skill_registry.register(
+            {
+                "name": "mcp:a:partial",
+                "source": "mcp:a",
+                "uri": "skill://a/demo",
+                "path": str(pkg),
+                "description": "d",
+            }
+        )
+        raise RuntimeError("stage exploded mid-round")
+
+    monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", _boom)
+    notified = _spy_notify(comp, monkeypatch)
+
+    comp._on_mcp_client_lifecycle("a", "started")
+    await _settle(comp)
+
+    assert notified, "失败轮的部分 registry 变更必须补发 update_skills"
 
 
 @pytest.mark.asyncio

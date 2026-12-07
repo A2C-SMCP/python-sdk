@@ -237,16 +237,20 @@ blob_handle = base64url( msgpack({
   （stop / keepalive-transport close / remove 停摘段），**去抖窗口 0ms（确认断开即标记）**；重连
   成功枚举且仍声明 → 恢复。未出现在枚举快照的来源不构成移除/孤儿依据（无全量兜底）。
   单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为 `临时目录 → 原子换入`，失败不删除旧包，
-  并在下次刷新时自愈两段 rename 的崩溃残留。
+  并在下次刷新时自愈两段 rename 的崩溃残留；单子资源读取设 30s 上限（不永久占住刷新锁）。
 - **通知**：移除/变更 → 轮末 `mark_dirty`（300ms debouncer）→ `server:update_skills`；
   **eager 首装成功无条件通知**（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不
   扰动 prompt）；**lazy 超时**的完成轮无论是否变化均补发。
 - **惰性退避**：同一 client 已枚举失败（`ENUMERATION_ERROR`/能力缺失）的来源在冷却期（30s）内
   不参与惰性重试（避免永久坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；
   lifecycle/通知触发的后台轮次不受此限。
+- **stdio 传输死亡**：stdio read stream 带 EOF/关闭 tap（`_EOFWatchReceiveStream`）——子进程被 kill/退出时
+  置传输死标记（`is_session_usable` 立即为假）并驱动既有收敛到 `error`；`astart` 对在册死 client
+  出册 + 幂等 `unavailable`（标孤儿）后重建。URI 集合比较以 **Registry 实时活跃投影**为准，每轮刷新
+  同步缓存（移除后同 client 重新声明可重装）。
 - **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
   失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
-  不复用旧 token。
+  不复用旧 token。`attach_mcp_manager` 解绑旧 manager callback（关闭归宿主）并解析 SKILL Home。
 - **停机**：`shutdown` 置 stopped 并取消刷新任务；停机后回调只标孤儿，不 emit、不再调度。
 - **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁**不做**（单写者
   假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。同实例 `shutdown` 后再次

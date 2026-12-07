@@ -2357,6 +2357,108 @@ async def test_stage_ex_materialize_failure_preserves_old_package_and_reports_ur
     assert reg.resolve("mcp:srv:my-skill") is not None
 
 
+async def test_stage_ex_cleans_abandoned_staging_dirs(tmp_path: Path) -> None:
+    """崩溃遗留的 ``.staging-*`` 目录在下一次该 source 刷新时被清理。"""
+    home = tmp_path / "home"
+    bid_dir = home / "mcp" / "srv"
+    bid_dir.mkdir(parents=True)
+    stale = bid_dir / f".staging-{'b' * 32}-stale"
+    stale.mkdir()
+    (stale / "junk.txt").write_text("x", encoding="utf-8")
+
+    mount = tmp_path / "mount-fresh"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(name="fresh-skill"), encoding="utf-8")
+    fresh = _root("skill://h/fresh", {"source": "mounted", "mount_dir": str(mount)})
+    listing = _detailed_listing([("srv", fresh)], authoritative=("srv",))
+
+    out = await stage_mcp_skills_ex(FakeManager([]), SkillRegistry(), home, listing=listing)
+
+    assert out.registered == ["mcp:srv:fresh-skill"]
+    assert not stale.exists(), "遗留 .staging-* 必须被清理"
+
+
+async def test_stage_ex_mid_materialize_failure_preserves_old_package_bytes(tmp_path: Path) -> None:
+    """物化中途失败（resources 第二子资源读取失败）→ 临时目录丢弃，已安装目录**字节不变**、旧 ref 可读。"""
+    root_uri = "skill://h/my-skill"
+    md_uri = "skill://h/my-skill/SKILL.md"
+    bin_uri = "skill://h/my-skill/assets/logo.bin"
+    root = _root(root_uri, {"source": "resources"})
+    sub_md = Resource(uri=md_uri, name="SKILL.md")
+    sub_bin = Resource(uri=bin_uri, name="logo.bin")
+    reads = {
+        md_uri: ReadResourceResult(contents=[TextResourceContents(uri=md_uri, text=_skill_md())]),
+        bin_uri: ReadResourceResult(contents=[BlobResourceContents(uri=bin_uri, blob=base64.b64encode(b"\x00\x01\x02").decode())]),
+    }
+    pairs = [("srv", root), ("srv", sub_md), ("srv", sub_bin)]
+    listing = _detailed_listing(pairs, authoritative=("srv",))
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+
+    first = await stage_mcp_skills_ex(FakeManager(pairs, reads), reg, home, listing=listing)
+    assert first.registered == ["mcp:srv:my-skill"]
+    pkg = home / "mcp" / "srv" / "my-skill"
+    before_md = (pkg / "SKILL.md").read_bytes()
+    before_bin = (pkg / "assets" / "logo.bin").read_bytes()
+
+    class _FlakyReads(FakeManager):
+        async def read_resource(self, server: str, uri: str) -> ReadResourceResult:
+            if str(uri) == bin_uri:
+                raise RuntimeError("mid-materialize failure on second subresource")
+            return await super().read_resource(server, uri)
+
+    changed_reads = {
+        md_uri: ReadResourceResult(
+            contents=[TextResourceContents(uri=md_uri, text=_skill_md(description="CHANGED CONTENT"))]
+        ),
+        bin_uri: reads[bin_uri],
+    }
+    out = await stage_mcp_skills_ex(_FlakyReads(pairs, changed_reads), reg, home, listing=listing)
+
+    assert out.registered == []
+    assert root_uri in out.failed_uris
+    assert (pkg / "SKILL.md").read_bytes() == before_md, "失败不得以半写内容覆盖旧包"
+    assert (pkg / "assets" / "logo.bin").read_bytes() == before_bin
+    assert reg.resolve("mcp:srv:my-skill") is not None, "旧 ref 仍可读，无悬空 active"
+
+
+async def test_stage_ex_materialize_read_timeout_preserves_old_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单子资源读取挂死 → 有界超时、只删临时目录、旧包字节不变（不永久占住刷新锁）。"""
+    import asyncio
+
+    monkeypatch.setattr(staging_mod, "_MATERIALIZE_READ_TIMEOUT", 0.05)
+    root_uri = "skill://h/hang"
+    md_uri = "skill://h/hang/SKILL.md"
+    root = _root(root_uri, {"source": "resources"})
+    sub_md = Resource(uri=md_uri, name="SKILL.md")
+    listing = _detailed_listing([("srv", root), ("srv", sub_md)], authoritative=("srv",))
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    reads = {md_uri: ReadResourceResult(contents=[TextResourceContents(uri=md_uri, text=_skill_md(name="hang"))])}
+    first = await stage_mcp_skills_ex(FakeManager([("srv", root), ("srv", sub_md)], reads), reg, home, listing=listing)
+    assert first.registered == ["mcp:srv:hang"]
+    pkg = home / "mcp" / "srv" / "hang"
+    before = (pkg / "SKILL.md").read_bytes()
+
+    class _HangingReads(FakeManager):
+        async def read_resource(self, server: str, uri: str) -> ReadResourceResult:
+            await asyncio.Event().wait()  # type: ignore[misc]
+
+    out = await asyncio.wait_for(
+        stage_mcp_skills_ex(
+            _HangingReads([("srv", root), ("srv", sub_md)], {}), reg, home, listing=listing
+        ),
+        timeout=5,
+    )
+
+    assert out.registered == []
+    assert root_uri in out.failed_uris
+    assert (pkg / "SKILL.md").read_bytes() == before, "读取超时不得破坏旧包"
+    assert reg.resolve("mcp:srv:hang") is not None
+
+
 async def test_stage_ex_recovers_crashed_swap_backup(tmp_path: Path) -> None:
     """两段 rename 崩溃残留（final 缺失、旧包在 .old-*）→ 下次刷新自愈回 final。"""
     home = tmp_path / "home"

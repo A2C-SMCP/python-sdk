@@ -178,7 +178,9 @@ async def test_astart_after_keepalive_death_reconnects_instead_of_false_ok(
     assert dead.adisconnect.await_count == 1, "死 client 必须被出册并回收"
     assert "srv" in manager._active_clients
     assert manager._active_clients["srv"] is not dead
-    assert events == [("srv", "started")], "重连成功必须重新发 started（技能恢复的触发点）"
+    # 丢弃死 client 时兜底发一次幂等 UNAVAILABLE（标孤儿），重连成功再发 started（恢复触发点）
+    assert ("srv", "unavailable") in events
+    assert events[-1] == ("srv", "started"), "重连成功必须重新发 started（技能恢复的触发点）"
 
 
 @pytest.mark.asyncio
@@ -197,4 +199,5 @@ async def test_astart_after_dead_handshake_failure_does_not_emit_started(
     with pytest.raises(ConnectionError):
         await manager.astart_client("srv")
 
-    assert events == [], "连接失败不得发 started"
+    assert ("srv", "unavailable") in events, "丢弃死 client 必须兜底标孤儿"
+    assert all(ev != "started" for _, ev in events), "连接失败不得发 started"

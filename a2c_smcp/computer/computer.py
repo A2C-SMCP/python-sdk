@@ -33,7 +33,7 @@ import threading
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -178,6 +178,8 @@ class _SkillRefreshOutcome:
     # 需发 ``server:update_skills``（changed 或 eager 成功强制通知）；与 changed 分离是因为
     # skill.md §5 要求「连接后的 eager 首装成功」即使集合未变也通知。
     notify: bool = False
+    # 本轮实际尝试枚举的来源（含失败）——lazy 超时补发按「被超时轮次覆盖」结算，不误清。
+    covered: set[str] = field(default_factory=set)
 
 
 if TYPE_CHECKING:
@@ -444,8 +446,8 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_refresh_failed_tokens: dict[str, tuple[tuple[object, int], float]] = {}
         # eager 首装强制通知（skill.md §5：连接后成功枚举即 MUST 发，即使集合未变）。
         self._skill_force_notify: set[str] = set()
-        # lazy 超时后，当前轮完成时 MUST 补发 notify（无论是否变化）。
-        self._skill_notify_on_complete: bool = False
+        # lazy 超时后待补发 notify 的来源集（轮次 covered 命中时才结算并清除）。
+        self._skill_notify_on_complete: set[str] = set()
         self._skill_refresh_stopped: bool = False
 
         # v0.2.1 事件触发链（S14，#67，设计 §8）：多源 SKILL 变更 → 去抖器标脏 → 缓存失效 + 单次 emit。
@@ -854,7 +856,7 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_discovered_tokens.clear()
         self._skill_refresh_failed_tokens.clear()
         self._skill_force_notify.clear()
-        self._skill_notify_on_complete = False
+        self._skill_notify_on_complete.clear()
         previous_refresh = self._skill_refresh_task
         self._skill_refresh_task = None
         if previous_refresh is not None and not previous_refresh.done():
@@ -1232,7 +1234,7 @@ class Computer(BaseComputer[PromptSession]):
             )
 
     async def _on_resource_list_changed_skills(self) -> None:
-        """skill:// 集合变化 → 重物化 mcp 源 + 孤儿对账 → 去抖器标脏（仿窗口缓存对比）。
+        """skill:// 集合变化 → 重物化 mcp 源 + **移除对账**（成功列表缺席→unregister）→ 去抖器标脏。
 
         集合未变化则仅 DEBUG 跳过（设计 §5.1：``_acollect_skill_refs`` 集合相同跳过）。变化时重物化 mcp 源
         并 :meth:`SkillEventDebouncer.mark_dirty`——emit 经去抖器与其它源在 300ms 窗口内合并为一次（设计 §8.1）。
@@ -1244,16 +1246,21 @@ class Computer(BaseComputer[PromptSession]):
             logger.error(f"收集 skill:// 资源失败，跳过 SKILL 刷新: {e}", exc_info=True)
             return
 
-        if new_skills == self._skills_cache:
+        # 🔴2：比较基准取 **Registry 实时活跃 mcp URI 投影**，而非可能陈旧的 `_skills_cache`
+        # （lifecycle/lazy 移除不回写缓存时，同 client 重新声明 + list_changed 会集合相等短路、
+        # 永不重装）。缓存仅作镜像，每轮刷新后同步。
+        current_uris = self._active_mcp_skill_uris()
+        if new_skills == current_uris:
+            self._skills_cache = current_uris
             logger.debug("收到 ResourceListChanged 但 skill:// 集合未变化，跳过 SKILL 重物化 / skill:// set unchanged, skip")
             return
 
-        added = len(new_skills - self._skills_cache)
-        removed = len(self._skills_cache - new_skills)
+        added = len(new_skills - current_uris)
+        removed = len(current_uris - new_skills)
         logger.info(f"skill:// 列表发生变化，重物化并标脏 SKILL 更新 | skill:// list changed. added={added}, removed={removed}")
         try:
             await self._restage_mcp_skills()
-            self._skills_cache = new_skills
+            self._skills_cache = self._active_mcp_skill_uris()
             self._skill_debouncer.mark_dirty()
         except Exception as e:  # pragma: no cover
             logger.error(f"SKILL 重物化/标脏失败: {e}", exc_info=True)
@@ -1303,15 +1310,16 @@ class Computer(BaseComputer[PromptSession]):
         """
         物化 mcp 源 ``skill://`` → 注册进 :class:`SkillRegistry` / Materialize & register mcp-source skills。
 
-        全量重物化（``bundle_id is None``）后做孤儿对账：本轮未出现的 mcp 源 SKILL → 标孤儿
-        （从 ``get_skills`` 排除，保留以便 source 回归时恢复）。SKILL Home 未就绪 / 无 manager → 空列表。
-        Full restage reconciles orphans: mcp-source skills absent this run are marked orphaned.
+        #317 / skill.md §5 最终语义：只有**成功完成的全量列表**参与对账——缺席 → **移除**
+        （``unregister``，含已孤儿条目；重连不恢复）；枚举失败/能力缺失 → 保留既有 refs；
+        孤儿只由确认断开触发（不在此处理）。SKILL Home 未就绪 / 无 manager → 空列表。
 
         #317：方法保持旧签名/调用形状（boot、ResourceListChanged 与既有测试锚点），内部收敛到统一单飞入口
-        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取。
+        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取；``outcome.notify``
+        （变更/eager 成功）在本入口补发 ``mark_dirty``，避免 boot/调用方吞掉通知（无客户端时 emit 为 no-op）。
 
         Args:
-            bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 孤儿对账。
+            bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 移除对账。
 
         Returns:
             list[str]: 本轮成功注册（或刷新）的 SKILL name 列表。
@@ -1320,6 +1328,8 @@ class Computer(BaseComputer[PromptSession]):
             return []
         scopes = {bundle_id} if bundle_id is not None else None
         outcome = await self._run_skill_refresh(scopes)
+        if outcome.notify and not self._skill_refresh_stopped:
+            self._skill_debouncer.mark_dirty()
         return outcome.registered
 
     async def _run_skill_refresh(self, scopes: set[str] | None) -> "_SkillRefreshOutcome":
@@ -1334,6 +1344,17 @@ class Computer(BaseComputer[PromptSession]):
                 return await self._arefresh_mcp_skills_locked(scopes)
             finally:
                 self._skill_refresh_inflight = previous
+                # 🔴2：每轮（含 lifecycle/lazy/失败）结束后把 URI 缓存同步到 Registry 真值，
+                # 避免「成功列表移除后缓存仍含 URI → 后续 list_changed 集合相等短路」。
+                self._skills_cache = self._active_mcp_skill_uris()
+
+    def _active_mcp_skill_uris(self) -> set[str]:
+        """Registry 实时活跃 mcp 源 URI 投影（集合比较的单一真源，替代陈旧独立缓存）。"""
+        return {
+            str(ref.get("uri", ""))
+            for ref in self._skill_registry.active_refs()
+            if str(ref.get("source", "") or "").startswith("mcp:")
+        }
 
     async def _arefresh_mcp_skills_locked(
         self,
@@ -1433,7 +1454,10 @@ class Computer(BaseComputer[PromptSession]):
 
         changed = self._skill_registry.revision != revision_before
         return _SkillRefreshOutcome(
-            registered=result.registered, changed=changed, notify=changed or forced
+            registered=result.registered,
+            changed=changed,
+            notify=changed or forced,
+            covered=set(listing.sources),
         )
 
     def _orphan_mcp_source(self, bundle_id: str) -> bool:
@@ -1481,6 +1505,7 @@ class Computer(BaseComputer[PromptSession]):
             self._skill_discovered_tokens.pop(bundle_id, None)
             self._skill_refresh_failed_tokens.pop(bundle_id, None)
             self._skill_force_notify.discard(bundle_id)
+            self._skill_notify_on_complete.discard(bundle_id)
             if changed and not self._skill_refresh_stopped:
                 self._skill_debouncer.mark_dirty()
         except Exception:  # pragma: no cover — 外部回调防御
@@ -1522,6 +1547,7 @@ class Computer(BaseComputer[PromptSession]):
                 return
             failed = False
             outcome: _SkillRefreshOutcome | None = None
+            revision_before = self._skill_registry.revision
             try:
                 outcome = await self._run_skill_refresh(scopes)
             except asyncio.CancelledError:
@@ -1530,12 +1556,16 @@ class Computer(BaseComputer[PromptSession]):
                 logger.error("MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s", e, exc_info=True)
                 failed = True
             if outcome is not None:
-                # changed / eager 成功强制通知 / lazy 超时后的补发（§4.4）——后者无论集合是否变化都发。
-                if (
-                    outcome.notify or self._skill_notify_on_complete
-                ) and not self._skill_refresh_stopped:
+                # changed / eager 成功强制通知 / lazy 超时后的补发（§4.4）——补发只结算**本轮实际覆盖**
+                # 的超时来源（不误清无关轮次）。
+                timed_out = self._skill_notify_on_complete & outcome.covered
+                if (outcome.notify or timed_out) and not self._skill_refresh_stopped:
                     self._skill_debouncer.mark_dirty()
-                self._skill_notify_on_complete = False
+                if timed_out:
+                    self._skill_notify_on_complete -= timed_out
+            elif self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:
+                # 🟡7：失败轮也可能已产生**部分** registry 变更（staging 中途异常）→ 补发通知。
+                self._skill_debouncer.mark_dirty()
             new_pending = self._skill_refresh_pending
             arrived = new_pending is None or bool(new_pending)
             if failed:
@@ -1581,6 +1611,8 @@ class Computer(BaseComputer[PromptSession]):
         if not needed:
             # 已覆盖（或已达失败退避）→ 零开销返回。
             return
+        # 本次希望覆盖的来源集（后续超时补发按它与轮次 covered 的交集结算）。
+        needed_initial = set(needed)
         bound = _GET_SKILLS_DISCOVERY_TIMEOUT if timeout is None else timeout
         inflight = self._skill_refresh_inflight
         external_covering = False
@@ -1597,7 +1629,7 @@ class Computer(BaseComputer[PromptSession]):
             if not needed:
                 if external_covering:
                     # 外部轮（如通知路径的 _restage_mcp_skills）不登记 task：等其释放单飞锁（有界）。
-                    await self._await_skill_refresh_lock(bound)
+                    await self._await_skill_refresh_lock(bound, needed_initial)
                 return
             self._ensure_skill_refresh_task()
             task = self._skill_refresh_task
@@ -1606,9 +1638,9 @@ class Computer(BaseComputer[PromptSession]):
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=bound)
         except TimeoutError:
-            # lazy 超时：返回当前活跃集合（不清空既有 refs），当前轮完成时 MUST 补发
-            # server:update_skills（§4.4：无论集合是否变化）。
-            self._skill_notify_on_complete = True
+            # lazy 超时：返回当前活跃集合（不清空既有 refs），**被超时轮次覆盖到这些来源时** MUST
+            # 补发 server:update_skills（§4.4：无论集合是否变化）。
+            self._skill_notify_on_complete.update(needed_initial)
             logger.warning(
                 "client:get_skills 惰性发现超时（%ss），返回当前 registry / lazy discovery timed out", bound
             )
@@ -1621,18 +1653,21 @@ class Computer(BaseComputer[PromptSession]):
         except Exception as e:
             logger.error("client:get_skills 惰性发现失败 / lazy discovery failed: %s", e, exc_info=True)
 
-    async def _await_skill_refresh_lock(self, timeout: float) -> None:
-        """有界等待单飞锁释放（外部在途轮次完成），超时只 WARN。"""
+    async def _await_skill_refresh_lock(self, timeout: float, needed: set[str]) -> None:
+        """有界等待单飞锁释放（外部在途轮次完成）；超时把 ``needed`` 登记为待补发来源。"""
         acquired = False
         try:
             await asyncio.wait_for(self._skill_refresh_lock.acquire(), timeout=timeout)
             acquired = True
         except TimeoutError:
+            self._skill_notify_on_complete.update(needed)
             logger.warning(
                 "client:get_skills 等待外部 SKILL 刷新轮次超时（%ss），返回当前 registry", timeout
             )
         finally:
             if acquired:
+                # 外部轮已完成且其 caller 已按变更 emit；清掉这些来源的待补发标记。
+                self._skill_notify_on_complete -= needed
                 self._skill_refresh_lock.release()
 
     def attach_mcp_manager(self, manager: MCPServerManager) -> None:
@@ -1641,7 +1676,15 @@ class Computer(BaseComputer[PromptSession]):
         说明 / Note: 多 Computer 共享同一个 manager 不支持（回调 last-wins）；每个 Computer 应持有
         独立 manager（staging 磁盘隔离另见文档）。本方法重置技能刷新状态（与 boot_up 对称），
         使 shutdown 后再注入新 manager 的宿主路径也能重新触发发现。
+        **旧 manager 的关闭归属宿主**：attach 只解绑其 lifecycle callback，不 close；若旧 manager 仍在
+        运行，宿主负责其生命周期。SKILL Home 未解析时在此解析（供未走 boot 的宿主路径使用）。
         """
+        previous = self.mcp_manager
+        if previous is not None and previous is not manager:
+            try:
+                previous.set_client_lifecycle_callback(None)
+            except Exception:  # pragma: no cover — 旧 manager 防御
+                logger.warning("failed to unbind lifecycle callback from previous MCP manager", exc_info=True)
         if self._skill_refresh_task is not None and not self._skill_refresh_task.done():
             self._skill_refresh_task.cancel()
         self._skill_refresh_task = None
@@ -1651,18 +1694,25 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_discovered_tokens.clear()
         self._skill_refresh_failed_tokens.clear()
         self._skill_force_notify.clear()
-        self._skill_notify_on_complete = False
+        self._skill_notify_on_complete.clear()
+        if self._skill_home is None:
+            try:
+                self._skill_home = self._resolve_skill_home()
+            except Exception as e:  # pragma: no cover — 防御性兜底
+                logger.error(f"attach_mcp_manager: SKILL Home 解析失败: {e}", exc_info=True)
         self.mcp_manager = manager
         manager.set_client_lifecycle_callback(self._on_mcp_client_lifecycle)
 
     def _reconcile_orphans(self, present_names: set[str], source_pred: Callable[[str], bool]) -> None:
         """
-        全量重物化 / 重扫后的孤儿对账（按源谓词限定）/ Orphan reconciliation after a full restage/rescan。
+        **旧式 duck-typed manager 回退 / user 源**的孤儿对账（按源谓词限定）/ Orphan reconciliation for
+        the legacy manager fallback and the user source.
 
         当前活跃、``source_pred(source)`` 命中、但本轮 ``present_names`` 未出现的 SKILL →
         :meth:`SkillRegistry.mark_orphan`（消失即从 ``get_skills`` 排除；恢复由 staging 的 ``register_or_update``
-        命中孤儿条目自动完成）。``source_pred`` 把对账**限定在单一源**——mcp（``startswith("mcp:")``）/ user
-        （``== SOURCE_USER``）/ 后续 marketplace（#61）各自传入谓词，互不误标。
+        命中孤儿条目自动完成）。``source_pred`` 把对账**限定在单一源**——user（``== SOURCE_USER``）/
+        后续 marketplace（#61）各自传入谓词，互不误标。**detailed mcp manager 不走本方法**：其成功全量
+        列表缺席由 :meth:`_arefresh_mcp_skills_locked` 做 **unregister（移除）**（skill.md §5）。
         ``source_pred`` confines reconciliation to a single source so the others are never mis-orphaned.
         """
         for ref in self._skill_registry.active_refs():

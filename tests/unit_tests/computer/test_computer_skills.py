@@ -15,7 +15,8 @@ Unit tests for the Computer SKILL subsystem wiring.
 - 持有 SkillRegistry + 真 SkillBlobResolver 接线（占位已替换）
 - 委托 get_skills / get_skill_ref / read_skill_resource（§9.2 包根仅取自 ref.path）
 - _acollect_skill_refs（manager 未就绪 → 空集；有 skill:// → URI 集）
-- _restage_mcp_skills 全量重物化 + 孤儿对账（消失→孤儿、回归→恢复）
+- _restage_mcp_skills 的**旧式 duck-typed manager 回退**：全量重物化 + 孤儿对账（消失→孤儿、回归→恢复）。
+  detailed manager 的「成功列表缺席→移除（unregister）」语义见 test_skill_lifecycle_discovery.py（#317）。
 - _on_manager_change skill:// 分支：集合变化→emit_update_skills；未变→跳过；ResourceUpdated(skill://)→emit
 - window:// 与 skill:// 并行（互不影响既有窗口行为）
 """
@@ -229,9 +230,14 @@ async def test_resource_list_changed_skill_set_changed_emits(tmp_path: Path, mon
     comp.socketio_client = client  # type: ignore[assignment]
 
     restaged: dict[str, int] = {"n": 0}
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
 
     async def fake_restage(server_name: str | None = None) -> list[str]:
         restaged["n"] += 1
+        comp.skill_registry.register(
+            {"name": "mcp:srv:demo", "source": "mcp:srv", "uri": "skill://srv/demo", "path": str(pkg), "description": "d"}
+        )
         return ["mcp:srv:demo"]
 
     async def fake_collect_skills() -> set[str]:
@@ -248,7 +254,8 @@ async def test_resource_list_changed_skill_set_changed_emits(tmp_path: Path, mon
     await comp._on_manager_change(SimpleNamespace(root=ResourceListChangedNotification()))  # type: ignore[arg-type]
     await _settle_resource_refresh(comp)  # #210：刷新在后台任务里，须结算后再断言
     assert restaged["n"] == 1
-    assert comp._skills_cache == {"skill://srv/demo"}  # 缓存由后台轮次提交（不再是处理器内同步更新）
+    # #317：缓存由后台轮次从 Registry 实时活跃投影提交（不再是处理器内同步更新）
+    assert comp._skills_cache == {"skill://srv/demo"}
     await comp._skill_debouncer.aflush()  # 结算去抖窗口 → emit（#67：emit 经去抖器，不再裸调）
     assert client.update_skills_called == 1
 
@@ -262,6 +269,12 @@ async def test_resource_list_changed_skill_set_unchanged_skips(tmp_path: Path, m
     comp.socketio_client = client  # type: ignore[assignment]
 
     restaged: dict[str, int] = {"n": 0}
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    # #317：比较基准是 Registry 实时活跃投影 → 先登记同名 mcp ref，使集合相等成立
+    comp.skill_registry.register(
+        {"name": "mcp:srv:demo", "source": "mcp:srv", "uri": "skill://srv/demo", "path": str(pkg), "description": "d"}
+    )
 
     async def fake_restage(server_name: str | None = None) -> list[str]:
         restaged["n"] += 1
