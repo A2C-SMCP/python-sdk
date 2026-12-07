@@ -117,7 +117,13 @@ def _discard_reconnecting_client(client: Any) -> None:
     """
     from socketio import base_client
 
-    base_client.reconnecting_clients[:] = [c for c in base_client.reconnecting_clients if c is not client]
+    clients = base_client.reconnecting_clients
+    # 倒序**原地**删（按对象身份）：不能用 `[:] = [...]` 读-改-写——跨 client 并发 append 的新条目
+    # 可能落在快照与回写之间而被覆盖。/ Delete in place by identity, descending; a slice-assignment
+    # read-modify-write could drop an entry appended concurrently by another client.
+    for idx in range(len(clients) - 1, -1, -1):
+        if clients[idx] is client:
+            del clients[idx]
 
 
 def forget_finished_reconnect_task(client: Any) -> None:
@@ -232,8 +238,9 @@ def is_transient_transport_error(exc: BaseException) -> bool:
     以 ``ConnectionError`` / ``TimeoutError``（含 ``socket.timeout``）为基，外加常见 HTTP 客户端库异常
     （按 ``type(exc).__module__`` 的顶层包判定）。**故意**不放行裸 ``OSError`` 的其它子类（``FileNotFoundError``
     / ``PermissionError`` 等本地错误——重试不会自愈）与 ``TypeError`` / ``AttributeError`` / 任意自定义异常
-    ——那会把编程错误（如上游签名变化）吞成无限静默重试。若 provider 依赖裸 ``ssl.SSLError`` 等，请包装为
-    ``ConnectionError`` / ``TimeoutError`` 或改用 HTTP 客户端库（其异常在 allow-list 内）。
+    ——那会把编程错误（如上游签名变化）吞成无限静默重试。若 provider 依赖裸 ``ssl.SSLError`` /
+    ``socket.gaierror`` 等（DNS/TLS；通常已被 requests/httpx 包装），请包装为 ``ConnectionError`` /
+    ``TimeoutError`` 或改用 HTTP 客户端库（其异常在 allow-list 内）。
     """
     if isinstance(exc, (ConnectionError, TimeoutError)):
         return True

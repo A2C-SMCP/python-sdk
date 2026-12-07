@@ -648,9 +648,19 @@ def test_sync_after_stale_entry_4008_maps_to_protocol_version_error(monkeypatch:
         def _4008_connect(self: Any, *args: Any, **kwargs: Any) -> None:
             raise _sio_4008()
 
+        disconnect_calls = {"n": 0}
+        original_disconnect = client.disconnect
+
+        def _counting_disconnect() -> None:
+            disconnect_calls["n"] += 1
+            original_disconnect()
+
+        monkeypatch.setattr(client, "disconnect", _counting_disconnect)
         monkeypatch.setattr(Client, "connect", _4008_connect)
         with pytest.raises(ProtocolVersionError):
             client.connect_to_server("http://localhost:1")
+        # 协议 §4 MUST：4008 必须先主动断开一次（不得只抛异常留给底层库自愈）
+        assert disconnect_calls["n"] == 1, "4008 路径必须恰好调用一次主动断开"
     finally:
         _clean_registry(client)
 
@@ -670,8 +680,18 @@ async def test_async_after_stale_entry_4008_maps_to_protocol_version_error(monke
         async def _4008_connect(self: Any, *args: Any, **kwargs: Any) -> None:
             raise _sio_4008()
 
+        disconnect_calls = {"n": 0}
+        original_disconnect = client.disconnect
+
+        async def _counting_disconnect() -> None:
+            disconnect_calls["n"] += 1
+            await original_disconnect()
+
+        monkeypatch.setattr(client, "disconnect", _counting_disconnect)
         monkeypatch.setattr(AsyncClient, "connect", _4008_connect)
         with pytest.raises(ProtocolVersionError):
             await client.connect_to_server("http://localhost:1")
+        # 协议 §4 MUST：4008 必须先主动断开一次（async 镜像）
+        assert disconnect_calls["n"] == 1, "4008 路径必须恰好调用一次主动断开"
     finally:
         _clean_registry(client)

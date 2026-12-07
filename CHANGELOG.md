@@ -1104,7 +1104,8 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   模块内异常；`utils/reconnect.py` 共享 allow-list）时规整为 socketio `ConnectionError` 让重试继续
   （次数受 `reconnection_attempts` 控制，缺省 0 = 不限），WARNING 只记 `type(e).__name__`（不带
   `exc_info`，消息可能含宿主数据）；首连 / 宿主手工连接、裸 `OSError` 的本地错误子类
-  （`FileNotFoundError` / `PermissionError`，重试不会自愈）以及非传输族编程错误（`TypeError` 等）一律原样
+  （`FileNotFoundError` / `PermissionError`，重试不会自愈；以及裸 `ssl.SSLError` / `socket.gaierror`
+  这类 DNS/TLS 错误，通常已被 requests/httpx 包装）以及非传输族编程错误（`TypeError` 等）一律原样
   逃出——可见优于无限静默重试（例外：`RuntimeError` 属既有握手异常族，循环内按 Y10 规整；`ValueError`
   由上游吞掉后重试）。`in_reconnect_loop` 的启动竞态兜底改用上游
   `socketio.base_client.reconnecting_clients` 列表按对象身份判定（上游在首拍 `connect()` 前 append、
