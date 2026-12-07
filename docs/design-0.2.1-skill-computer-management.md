@@ -239,7 +239,8 @@ blob_handle = base64url( msgpack({
   单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为 `临时目录 → 原子换入`，失败不删除旧包，
   并在下次刷新时自愈两段 rename 的崩溃残留。
 - **通知**：移除/变更 → 轮末 `mark_dirty`（300ms debouncer）→ `server:update_skills`；
-  **eager 首装成功无条件通知**（即使集合未变）；**lazy 超时**的完成轮无论是否变化均补发。
+  **eager 首装成功无条件通知**（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不
+  扰动 prompt）；**lazy 超时**的完成轮无论是否变化均补发。
 - **惰性退避**：同一 client 已枚举失败（`ENUMERATION_ERROR`/能力缺失）的来源在冷却期（30s）内
   不参与惰性重试（避免永久坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；
   lifecycle/通知触发的后台轮次不受此限。

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from mcp.types import Resource
@@ -172,6 +173,9 @@ async def test_eager_start_notifies_even_without_change(
 ) -> None:
     """skill.md §5：连接后 eager 成功枚举 MUST 发 server:update_skills（即使集合未变）。"""
     comp = _computer(tmp_path)
+    # eager 通知仅在册（有 Socket.IO 客户端/Agent 可收）时登记；weakref 需保持强引用。
+    dummy_client = type("_DummyClient", (), {})()
+    comp.socketio_client = dummy_client  # type: ignore[assignment]
     mgr = _DetailedManager()
     res = _mounted("skill://a/demo", tmp_path / "src-a")
     mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
@@ -188,8 +192,34 @@ async def test_eager_start_notifies_even_without_change(
     comp._on_mcp_client_lifecycle("a", "started")
     await _settle(comp)
 
+    assert dummy_client is not None  # weakref 强引用保持到断言之后
     assert comp.skill_registry.revision == first_revision
     assert notified, "eager 成功枚举即使集合未变也必须发 update_skills"
+
+
+@pytest.mark.asyncio
+async def test_eager_start_without_client_does_not_force_notify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无 Socket.IO 客户端（纯本地 CLI）时 eager 成功不登记强制通知，避免扰动交互式 prompt。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    notified = _spy_notify(comp, monkeypatch)
+
+    comp._on_mcp_client_lifecycle("a", "started")
+    await _settle(comp)
+    revision = comp.skill_registry.revision
+    notified.clear()
+
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 2))
+    comp._on_mcp_client_lifecycle("a", "started")
+    await _settle(comp)
+
+    assert comp.skill_registry.revision == revision
+    assert notified == [], "无客户端时不应为『通知无人可收』的 eager 轮次扰动 debouncer"
 
 
 # ── stopped / unavailable → 孤儿 ───────────────────────────────────────────
@@ -483,8 +513,6 @@ async def test_multi_computer_isolation(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_on_get_skills_validates_computer_before_discovery(tmp_path: Path) -> None:
     """畸形请求（computer 不匹配）不得触发全量 RPC。"""
-    from types import SimpleNamespace
-
     from a2c_smcp.computer.socketio.client import SMCPComputerClient
     from a2c_smcp.exceptions import SMCPNamespaceError
 
@@ -502,8 +530,6 @@ async def test_on_get_skills_validates_computer_before_discovery(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_on_get_skills_triggers_lazy_discovery_and_returns_new_set(tmp_path: Path) -> None:
     """正向链路：handler 在取 registry **前** await 惰性发现，返回发现后的集合。"""
-    from types import SimpleNamespace
-
     from a2c_smcp.computer.socketio.client import SMCPComputerClient
 
     comp = _computer(tmp_path)

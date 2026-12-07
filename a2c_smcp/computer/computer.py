@@ -1465,7 +1465,10 @@ class Computer(BaseComputer[PromptSession]):
                     return  # 停机后只允许孤儿标记（下方 stopped/unavailable），不得复活调度
                 self._skill_refresh_failed_tokens.pop(bundle_id, None)
                 # eager 首装：成功枚举后 MUST 发 server:update_skills（即使集合未变）。
-                self._skill_force_notify.add(bundle_id)
+                # 仅在存在 Socket.IO 客户端时登记：无客户端（纯本地 CLI）时 debouncer 的结算
+                # 也可能扰动交互式 prompt，且协议通知本就无人可收（后续 Agent 加入会主动拉取）。
+                if self.socketio_client is not None:
+                    self._skill_force_notify.add(bundle_id)
                 self._mark_skill_refresh_dirty(bundle_id)
                 self._ensure_skill_refresh_task()
                 return

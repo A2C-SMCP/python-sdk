@@ -899,7 +899,8 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
     → 保留既有 refs，不移除、不孤儿，`get_skill` 仍成功；仅 SDK-local 诊断。
   - 删除「未出现在枚举快照的来源 → 孤儿」兜底：未枚举来源不构成移除/孤儿依据。
 - **通知**：移除/变更 → 轮末 `mark_dirty`（既有 300ms debouncer）→ `server:update_skills`；
-  **eager 首装成功**无条件通知（即使集合未变）；**lazy 超时**的完成轮无论是否变化均补发。
+  **eager 首装成功**无条件通知（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不扰动
+  prompt）；**lazy 超时**的完成轮无论是否变化均补发。
 - **并发/代际**：刷新单飞 + per-source `(client, generation)` 守卫；失配丢弃 staging 结果，stop/restart
   后不复活旧来源。惰性 `get_skills` 对同一 client 已枚举失败的来源冷却 30s（不每次吃满 15s）；
   lifecycle/通知触发的后台轮次仍会重试。单技能物化失败经 `failed_uris` 保留旧 ref。
