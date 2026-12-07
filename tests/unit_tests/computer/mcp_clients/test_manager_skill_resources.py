@@ -184,6 +184,31 @@ async def test_enumerate_page_limit_discards_partial_and_keeps_other_sources(
     assert out.authoritative == {"good"}
 
 
+async def test_enumerate_source_timeout_is_bounded_and_discards_partial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单 source 枚举挂死 → 有界返回 ENUMERATION_ERROR（保留既有集合），不拖垮其他来源。"""
+    import asyncio
+
+    monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager._SKILL_LIST_SOURCE_TIMEOUT", 0.05)
+
+    class _HangingClient:
+        is_session_usable = True
+
+        async def list_resources_page(self, cursor: str | None = None):
+            await asyncio.Event().wait()  # 永不返回
+
+    good = _PagedClient([([_res("skill://g/x")], None)])
+    mgr = MCPServerManager()
+    mgr._active_clients = {"hang": _HangingClient(), "good": good}  # type: ignore[assignment]
+
+    out = await asyncio.wait_for(mgr.enumerate_skill_resources(), timeout=2)
+
+    assert out.sources["hang"].status is SkillEnumerationStatus.ENUMERATION_ERROR
+    assert [str(r.uri) for _, r in out.pairs] == ["skill://g/x"]
+    assert out.authoritative == {"good"}
+
+
 async def test_enumerate_scoped_missing_source_is_unavailable() -> None:
     """scoped 目标不在活跃集（stop/remove 竞态）→ CLIENT_UNAVAILABLE（保留既有集合）。"""
     mgr = MCPServerManager()

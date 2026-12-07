@@ -2355,3 +2355,26 @@ async def test_stage_ex_materialize_failure_preserves_old_package_and_reports_ur
     assert str(res.uri) in out.failed_uris
     assert (pkg / "SKILL.md").is_file(), "失败不得破坏已物化的旧包"
     assert reg.resolve("mcp:srv:my-skill") is not None
+
+
+async def test_stage_ex_recovers_crashed_swap_backup(tmp_path: Path) -> None:
+    """两段 rename 崩溃残留（final 缺失、旧包在 .old-*）→ 下次刷新自愈回 final。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    bid_dir = home / "mcp" / "srv"
+    backup = bid_dir / f".old-{'a' * 32}-my-skill"
+    backup.mkdir(parents=True)
+    (backup / "SKILL.md").write_text(_skill_md(name="my-skill"), encoding="utf-8")
+    assert not (bid_dir / "my-skill").exists()
+
+    mount = tmp_path / "mount-fresh"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(name="fresh-skill"), encoding="utf-8")
+    fresh = _root("skill://h/fresh", {"source": "mounted", "mount_dir": str(mount)})
+    listing = _detailed_listing([("srv", fresh)], authoritative=("srv",))
+
+    out = await stage_mcp_skills_ex(FakeManager([]), SkillRegistry(), home, listing=listing)
+
+    assert out.registered == ["mcp:srv:fresh-skill"]
+    assert (bid_dir / "my-skill" / "SKILL.md").is_file(), "崩溃残留必须自愈回 final"
+    assert not backup.exists()

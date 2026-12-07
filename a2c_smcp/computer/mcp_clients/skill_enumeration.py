@@ -36,6 +36,14 @@ class SkillEnumerationStatus(StrEnum):
     ENUMERATION_ERROR = "enumeration_error"
 
 
+class ClientLifecycleEvent(StrEnum):
+    """manager → Computer 的 client 生命周期事件（单一常量源，防两侧字面量漂移）。"""
+
+    STARTED = "started"
+    STOPPED = "stopped"
+    UNAVAILABLE = "unavailable"
+
+
 @dataclass(frozen=True)
 class SkillSourceEnumeration:
     """单个来源的枚举结论 / Enumeration outcome for one source."""
@@ -51,7 +59,8 @@ class SkillResourceEnumeration:
     Attributes:
         pairs: ``(bundle_id, Resource)`` 列表（已按 ``skill://`` 过滤，完整消费 cursor）。
         sources: 每个被尝试来源的状态；**包括** 0 资源的 ``OK`` 来源。
-        tokens: 每个来源枚举时的 ``(client 对象, active_client_generation)``；仅记录可用 client。
+        tokens: 每个在册来源枚举时的 ``(client 对象, active_client_generation)`` 快照（**含不可用 client**
+            ——Computer 用它判断「同一 client 已死」并兜底标孤儿；guard 另以当前可用性为准）。
         detailed: ``False`` = 旧式 duck-typed manager 的回退结果（无 per-source 语义，走传统全量对账）。
     """
 

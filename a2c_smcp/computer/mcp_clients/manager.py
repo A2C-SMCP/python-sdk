@@ -63,6 +63,7 @@ from a2c_smcp.computer.mcp_clients.oauth_types import (
     default_oauth_options,
 )
 from a2c_smcp.computer.mcp_clients.skill_enumeration import (
+    ClientLifecycleEvent,
     SkillEnumerationStatus,
     SkillResourceEnumeration,
     SkillSourceEnumeration,
@@ -641,6 +642,10 @@ class MCPServerManager:
                         self._retire_oauth_bundle(bundle_id)
                     if self._auto_connect and start:
                         action = "start"
+                    else:
+                        # #317：配置存在但 client 未激活且不会 start → 该 source 不可用，发 stopped
+                        # （幂等；覆盖无活跃 client 但 registry 仍有旧技能）。
+                        self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             else:
                 self._servers_config[bundle_id] = config
                 self._servers_config_raw[bundle_id] = config
@@ -713,7 +718,7 @@ class MCPServerManager:
                     self._servers_config_raw.pop(bundle_id, None)
                 # #317：remove 无条件发 stopped（覆盖「无活跃 client 但 registry 仍有该 source 技能」的
                 # 幂等形态）；已被 _astop_client_locked 发过时事件处理器幂等。
-                self._notify_client_lifecycle(bundle_id, "stopped")
+                self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
                 # 结构变更刷新（reuse_cached=True）：被移除者已随 client 退役离开快照，其余 bundle 的上游未变。
                 await self._arefresh_tool_mapping(reuse_cached=True)
 
@@ -738,6 +743,9 @@ class MCPServerManager:
             async with self._lock:
                 self._servers_config[bundle_id] = config
                 self._servers_config_raw[bundle_id] = config
+            # #317：disabled 分支同样无条件发 stopped（幂等），覆盖「无活跃 client 但 registry 仍有该
+            # source 技能」的残留形态。
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             return
 
         rendered = await self._amaterialize(bundle_id, config)
@@ -981,6 +989,8 @@ class MCPServerManager:
                     # 再走正常 materialize/spawn。出册后残留路由由随后的 _aspawn_client 刷新收敛。
                     self._active_clients.pop(bundle_id, None)
                     _bump_active_client_generation(self._active_client_generations, bundle_id)
+                    # 出册即撤销「已连接」状态：materialize 失败时状态面不得仍显示 CONNECTED。
+                    self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
                     stale_client = existing
 
                 # §5.13（#192，对齐 rust start_client_by_id_materialized）：从 stopped 实际启动 → 从 **raw 声明店**
@@ -1276,7 +1286,7 @@ class MCPServerManager:
             self._connection_states[bundle_id] = MCPServerConnectionState.CONNECTED
             # #317：在**登记同步段内**发 started——若放到 tool mapping 刷新之后，其抛错/取消会让
             # 「client 已登记但技能永不发现」。回调为同步且无锁，安全（异常由 _notify 吞掉）。
-            self._notify_client_lifecycle(bundle_id, "started")
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STARTED)
         # ExposedToolMapping 刷新不再抛跨 server 重名（bundle_id 前缀天然唯一），无需回滚。
         # #222：刷新移出状态锁（自取锁 + 锁外 RPC），且用**结构变更**语义——本 bundle 刚 bump 世代 ⇒
         # 缓存天然未命中（**必真读自身** ⇒「astart_client 返回后工具立即可见」契约不变），
@@ -1779,7 +1789,7 @@ class MCPServerManager:
                 _bump_active_client_generation(self._active_client_generations, bundle_id)
         if client:
             # #317：在 adisconnect **之前**发 stopped——即使状态机断开抛错，孤儿标记也不丢。
-            self._notify_client_lifecycle(bundle_id, "stopped")
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             # disconnect 在状态锁外（慢 I/O），随后刷新映射（#222：刷新自取锁，不再需要外包状态锁）
             await client.adisconnect()
             # 结构变更刷新（reuse_cached=True）：被停止者已离场（其缓存条目随提交重绑定剪除），
@@ -2839,7 +2849,7 @@ class MCPServerManager:
     def _on_client_state(self, bundle_id: BUNDLE_ID, source: str, dest: str) -> None:
         """per-client 状态回调（同步）：不可用方向（error/disconnected）→ ``unavailable``。"""
         if dest in ("error", "disconnected"):
-            self._notify_client_lifecycle(bundle_id, "unavailable")
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.UNAVAILABLE)
 
     async def read_resource(self, bundle_id: BUNDLE_ID, uri: str) -> ReadResourceResult:
         """

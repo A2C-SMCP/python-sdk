@@ -895,10 +895,13 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   `CLIENT_UNAVAILABLE` / `ENUMERATION_ERROR`（含超时与翻页上限，丢弃 partial pairs）；失败来源**保留**
   既有活跃集合，不再被当成权威空集批量误标孤儿。单技能物化失败同样保留旧 ref。
 - **并发/代际**：刷新单飞 + per-source `(client, generation)` 守卫；失配丢弃 staging 结果，stop/restart
-  后不复活旧来源；registry 修订号只在真实变化时发 `server:update_skills`。
+  后不复活旧来源；registry 修订号只在真实变化时发 `server:update_skills`。惰性 `get_skills` 对**同一
+  client 已枚举失败**的来源退避（不再每次调用都吃满 15s），lifecycle/通知触发的后台轮次仍会重试。
+  全量轮保留安全兜底：active ref 的来源不在本轮活跃快照（无 client）且无枚举失败记录 → 标孤儿。
 - **前置修复**：`astart` 对在册但不可用的 client 不再假成功早退（出册后重新 spawn）；
   per-bundle stop epoch 拒绝 stop 后 detached OAuth 的 late commit；mcp 源物化改为**临时目录 + 原子
-  换入**，失败不破坏既有包（验收「不出现损坏文件」）。
+  换入**，失败不破坏既有包（验收「不出现损坏文件」），并在下次刷新时自愈两段 rename 的崩溃残留
+  （`.old-*` → final）。
 - **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁不做（单写者假设；
   registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果
   （`SkillRefreshResult`）留待后续（B）。

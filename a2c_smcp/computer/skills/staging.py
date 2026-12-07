@@ -695,17 +695,51 @@ async def stage_mcp_skills_ex(
 
 
 def _cleanup_staging_residue(home: Path, bundle_id: str) -> None:
-    """清理上次崩溃遗留的 ``.staging-*`` 目录（best-effort）。
+    """清理 ``.staging-*`` 并**自愈**两段 rename 的崩溃残留（best-effort）。
 
-    **不**清理 ``.old-*``：它是原子换入失败/中断后的唯一旧包副本；自动删除可能造成数据丢失，
-    宁可留待人工/后续策略处理。
+    ``_swap_into_place`` 先 ``final → .old-<run>-<final>`` 再 ``work → final``；若进程在两段之间被杀
+    （或回滚失败），``final`` 缺失而唯一旧包滞留在 ``.old-*``。此处按 final 名分组、按 mtime 新→旧：
+    - ``final`` 缺失 → 把**最新**备份 rename 回 final（恢复），其余备份删除；
+    - ``final`` 已存在 → 删除全部遗留备份（已被更新包取代）。
+
+    只处理 ``.old-<32hex>-<final>`` 形状；其余目录不碰。单写者假设（同一 SKILL Home 由单个 Computer
+    刷新；多 Computer 共享 home 的磁盘隔离不在 #317 范围）。
     """
     bid_dir = home / SOURCE_MCP / bundle_id
     if not bid_dir.is_dir():
         return
+    backups: dict[str, list[Path]] = defaultdict(list)
     for child in bid_dir.iterdir():
-        if child.is_dir() and child.name.startswith(".staging-"):
+        if not child.is_dir():
+            continue
+        if child.name.startswith(".staging-"):
             shutil.rmtree(child, ignore_errors=True)
+            continue
+        match = re.fullmatch(r"\.old-([0-9a-f]{32})-(.+)", child.name)
+        if match:
+            backups[match.group(2)].append(child)
+    for final_name, paths in backups.items():
+        final = bid_dir / final_name
+        try:
+            paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:  # pragma: no cover — stat 失败时保持原序
+            pass
+        if final.exists():
+            for stale in paths:
+                shutil.rmtree(stale, ignore_errors=True)
+            continue
+        try:
+            paths[0].rename(final)
+        except OSError as e:  # pragma: no cover — 恢复失败留待下次
+            logger.warning(
+                "failed to recover swap residue %s -> %s: %s",
+                sanitize_path_for_diagnostics(str(paths[0])),
+                sanitize_path_for_diagnostics(str(final)),
+                safe_exception_text(e),
+            )
+            continue
+        for stale in paths[1:]:
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def _swap_into_place(work: Path, final: Path) -> None:

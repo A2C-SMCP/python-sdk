@@ -490,3 +490,147 @@ async def test_on_get_skills_validates_computer_before_discovery(tmp_path: Path)
         await SMCPComputerClient.on_get_skills(fake_self, {"computer": "other", "req_id": "r1"})  # type: ignore[arg-type]
 
     assert mgr.enumerate_calls == []
+
+
+@pytest.mark.asyncio
+async def test_on_get_skills_triggers_lazy_discovery_and_returns_new_set(tmp_path: Path) -> None:
+    """正向链路：handler 在取 registry **前** await 惰性发现，返回发现后的集合。"""
+    from types import SimpleNamespace
+
+    from a2c_smcp.computer.socketio.client import SMCPComputerClient
+
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    fake_self = SimpleNamespace(computer=comp)
+
+    ret = await SMCPComputerClient.on_get_skills(
+        fake_self, {"computer": "comp-317", "req_id": "r1"}  # type: ignore[arg-type]
+    )
+
+    assert [s["name"] for s in ret["skills"]] == ["mcp:a:demo"]
+    assert mgr.enumerate_calls == ["a"], "handler 必须先触发惰性发现再取 registry"
+
+
+@pytest.mark.asyncio
+async def test_lazy_discovery_default_timeout_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    comp = _computer(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowManager(_DetailedManager):
+        async def enumerate_skill_resources(self, bundle_id: str | None = None) -> SkillResourceEnumeration:
+            self.enumerate_calls.append(bundle_id)
+            started.set()
+            await release.wait()
+            return self.full_listing
+
+    mgr = _SlowManager()
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    monkeypatch.setattr("a2c_smcp.computer.computer._GET_SKILLS_DISCOVERY_TIMEOUT", 0.05)
+
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await comp.aensure_skills_discovered()  # 默认 timeout 走模块常量（被 monkeypatch）
+    elapsed = loop.time() - t0
+
+    assert started.is_set()
+    assert elapsed < 1.0, "默认超时必须有界（不随真实 15s 常量跑满）"
+    release.set()
+    await _settle(comp)
+
+
+@pytest.mark.asyncio
+async def test_lazy_discovery_skips_permanently_failing_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ENUMERATION_ERROR 记录失败 token+时间：冷却期内不重复吃满超时，冷却到期后允许再试。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    mgr.set_source("a", pairs=[], status=SkillEnumerationStatus.ENUMERATION_ERROR, token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+
+    await comp.aensure_skills_discovered(timeout=1)
+    first_calls = len(mgr.enumerate_calls)
+    assert first_calls == 1
+
+    await comp.aensure_skills_discovered(timeout=1)
+    assert len(mgr.enumerate_calls) == first_calls, "冷却期内同一 client 已失败 → 不重试"
+
+    monkeypatch.setattr("a2c_smcp.computer.computer._SKILL_FAILED_RETRY_COOLDOWN", 0.0)
+    await comp.aensure_skills_discovered(timeout=1)
+    assert len(mgr.enumerate_calls) == first_calls + 1, "冷却到期后允许再试"
+
+
+@pytest.mark.asyncio
+async def test_boot_up_resets_skill_refresh_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from a2c_smcp.computer.mcp_clients.manager import MCPServerManager
+
+    async def _noop_ainit(self: MCPServerManager, servers: object) -> None:
+        return None
+
+    monkeypatch.setattr(MCPServerManager, "ainitialize", _noop_ainit)
+    comp = Computer(name="comp-317", skill_home=tmp_path / "home", auto_connect=False, auto_reconnect=False)
+    comp._skill_refresh_stopped = True
+    comp._skill_refresh_pending = {"x"}
+    comp._skill_discovered_tokens["x"] = (object(), 1)
+    comp._skill_refresh_failed_tokens["x"] = ((object(), 1), 0.0)
+
+    await comp.boot_up()
+
+    assert comp._skill_refresh_stopped is False
+    assert comp._skill_refresh_pending == set()
+    assert comp._skill_discovered_tokens == {}
+    assert comp._skill_refresh_failed_tokens == {}
+    await comp.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_inflight_refresh_task(tmp_path: Path) -> None:
+    comp = _computer(tmp_path)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class _SlowManager(_DetailedManager):
+        async def enumerate_skill_resources(self, bundle_id: str | None = None) -> SkillResourceEnumeration:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    mgr = _SlowManager()
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    comp._on_mcp_client_lifecycle("a", "started")
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    await comp.shutdown()
+
+    assert cancelled.is_set(), "shutdown 必须取消在途刷新任务"
+    assert comp._skill_refresh_task is None
+
+
+@pytest.mark.asyncio
+async def test_full_restage_orphans_refs_of_sources_absent_from_snapshot(tmp_path: Path) -> None:
+    """全量兜底：active ref 的来源不在本轮枚举快照（无活跃 client）→ 孤儿（失败来源不受此兜底影响）。"""
+    comp = _computer(tmp_path)
+    pkg = tmp_path / "ghostpkg"
+    pkg.mkdir()
+    (pkg / "SKILL.md").write_text(_SKILL_MD, encoding="utf-8")
+    comp.skill_registry.register({"name": "mcp:ghost:demo", "source": "mcp:ghost", "path": str(pkg)})
+
+    mgr = _DetailedManager()  # 快照为空：ghost 无活跃 client、无枚举失败
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+
+    assert comp.skill_registry.is_orphan("mcp:ghost:demo")

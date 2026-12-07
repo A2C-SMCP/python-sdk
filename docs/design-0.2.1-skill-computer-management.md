@@ -232,13 +232,18 @@ blob_handle = base64url( msgpack({
 - **对账**：`manager.enumerate_skill_resources` 给出 per-source 结论——`OK`/`UNSUPPORTED_CAPABILITY`
   为权威（参与 present/absent），`CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页
   上限）**保留**既有活跃集合。单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为
-  `临时目录 → 原子换入`，失败不删除旧包。
+  `临时目录 → 原子换入`，失败不删除旧包，并在下次刷新时自愈两段 rename 的崩溃残留。全量轮对
+  「不在本轮活跃快照且无枚举失败记录」的 mcp 来源做安全兜底孤儿。
+- **惰性退避**：同一 client 已 `ENUMERATION_ERROR` 的来源在冷却期（30s）内不参与惰性重试（避免永久
+  坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；lifecycle/通知触发的后台轮次不受此限。
 - **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
   失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
   不复用旧 token。
 - **停机**：`shutdown` 置 stopped 并取消刷新任务；停机后回调只标孤儿，不 emit、不再调度。
 - **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁**不做**（单写者
-  假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。
+  假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。同实例 `shutdown` 后再次
+  `boot_up` 的复用沿用既有 debouncer 语义（`shutdown` 已永久关闭 emit；registry 更新仍生效但不广播），
+  需要完整复用请重新构造 `Computer`。
 
 ### 5.2 mcp: 源枚举 `a2c_smcp/computer/mcp_clients/manager.py`
 
