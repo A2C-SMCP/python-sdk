@@ -64,20 +64,31 @@ SAFE_IMPORT_SOURCES: dict[str, frozenset[str]] = {
 #: 安全出口调用（见 :func:`_verified_local_helpers`）——只按名字信任会让同名改写绕过守卫。
 SAFE_LOCAL_HELPERS = frozenset({"_server_name_for_display", "_padding"})
 
+#: 自证 helper 的**函数体**里必须出现下列调用之一（``display_width`` 只产出 int，视同安全）。
+VERIFIED_HELPER_CALLS = frozenset({"escape", "display_text", "display_exception", "display_width"})
 
-def _verified_local_helpers(source: str, tree: ast.AST) -> frozenset[str]:
+
+def _verified_local_helpers(tree: ast.AST) -> frozenset[str]:
     """筛出「定义在本文件、且函数体确实调用了安全出口」的本地 helper 名。
 
-    只看名字不够：把同名函数改写成直接返回原始值，守卫会继续放行。这里要求函数体（``get_source_segment``
-    取的**本函数**源码）里出现安全出口调用；``display_width`` 一并放行（它只返回 int）。
+    只看名字不够：把同名函数改写成直接返回原始值，守卫会继续放行。判定用 **AST 调用节点**并跳过
+    docstring——源码段/字符串里出现 ``escape(`` 只是说明文字，不代表实现（审查 N3）。
     """
     verified: set[str] = set()
-    tokens = ("escape(", "display_text(", "display_exception(", "display_width(")
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in SAFE_LOCAL_HELPERS:
-            body = ast.get_source_segment(source, node) or ""
-            if any(token in body for token in tokens):
-                verified.add(node.name)
+        if not isinstance(node, ast.FunctionDef) or node.name not in SAFE_LOCAL_HELPERS:
+            continue
+        body = list(node.body)
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]  # 跳过 docstring
+        calls = {_call_name(sub) for stmt in body for sub in ast.walk(stmt) if isinstance(sub, ast.Call)}
+        if calls & VERIFIED_HELPER_CALLS:
+            verified.add(node.name)
     return frozenset(verified)
 
 
@@ -278,7 +289,7 @@ def find_violations(*roots: Path) -> list[Violation]:
         rel = str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
         table_names = _table_object_names(tree)
         # 安全名字 = 从安全来源导入的名字 + 本文件自证过的 helper。
-        safe_names = _safe_imported_names(tree) | _verified_local_helpers(source, tree)
+        safe_names = _safe_imported_names(tree) | _verified_local_helpers(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 # ``table.title = f"...{x}"`` 也是 markup 通道（Table 标题在渲染时解析）。
@@ -457,6 +468,9 @@ class TestGuardDetectsKnownBadShapes:
             ('t.add_column("h", footer=f"x {name}")', "name"),
             # 本地 helper 只按名字信任是假阴：同名但体内不转义必须被抓到
             ('def _server_name_for_display(n):\n    return str(n)\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            # docstring 里出现 escape( 不代表实现（审查 N3：旧实现扫源码段会误信）
+            ('def _server_name_for_display(n):\n    \"\"\"Mirrors escape(x) semantics.\"\"\"\n    return str(n)\n'
              'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
         ],
     )

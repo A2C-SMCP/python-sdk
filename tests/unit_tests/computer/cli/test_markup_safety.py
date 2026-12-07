@@ -476,6 +476,36 @@ class TestColumnAlignment:
 
         assert display_width("a\x1bb") == len("a\\x1bb") == 6
 
+    def test_ambiguous_candidates_render_aligned_columns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """**生产调用点**端到端：`_resolve_or_report` 的候选列必须真的补齐（审查 N5）。
+
+        只测 `_padding` 本身是假绿——删掉调用点照样绿。这里走真实渲染路径，断言两行等宽。
+        """
+        from a2c_smcp.computer.cli import interactive_impl as impl
+        from a2c_smcp.computer.cli.resolve import AmbiguousTargetError, ServerCandidate
+
+        buf = _sink(monkeypatch, impl)
+        candidates = (
+            ServerCandidate(bundle_id="a[/]", name="n1", attribution="x"),
+            ServerCandidate(bundle_id="bb", name="n2", attribution="y"),
+            # 控制字符会渲染成 4 个可见字符（`\x1b`），宽度必须按这个算——否则「按转义前长度算」的回归
+            # 在这里也照样绿（M23 首跑 SURVIVED 的原因）。
+            ServerCandidate(bundle_id="c\x1bd", name="n3", attribution="z"),
+        )
+        monkeypatch.setattr(impl, "collect_candidates", lambda *_a, **_k: [])
+
+        def _raise(*_a: Any, **_k: Any) -> str:
+            raise AmbiguousTargetError("tok", candidates)
+
+        monkeypatch.setattr(impl, "resolve_target", _raise)
+        assert impl._resolve_or_report(SimpleNamespace(), "tok", settings_flag_path=None) is None
+
+        lines = [line for line in buf.getvalue().splitlines() if any(f"n{i}" in line for i in (1, 2, 3))]
+        assert len(lines) == 3
+        assert {len(line) for line in lines} == {len(lines[0])}, (
+            "候选列未按可见宽度补齐（渲染后行宽不一致）：\n" + "\n".join(lines)
+        )
+
     def test_padding_aligns_rows_with_different_bracket_counts(self) -> None:
         """不同「转义开销」的候选（方括号 / 控制字符）补齐后，**rich 渲染出的行宽一致**。"""
         from a2c_smcp.computer.cli.interactive_impl import _padding

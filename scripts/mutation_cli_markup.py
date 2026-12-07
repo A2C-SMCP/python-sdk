@@ -73,6 +73,7 @@ T_MP_LEDGER = T_SAFETY + "::TestMarketplaceLedgerSinks::test_marketplace_list_re
 T_MP_INFO = T_SAFETY + "::TestMarketplaceLedgerSinks::test_marketplace_info_renders_hostile_timestamp_and_sha"
 T_PICKER = T_SAFETY + "::TestInputPickerSink::test_pick_table_renders_hostile_title_and_label"
 T_WIDTH = T_SAFETY + "::TestColumnAlignment::test_padding_aligns_rows_with_different_bracket_counts"
+T_WIDTH_CALLSITE = T_SAFETY + "::TestColumnAlignment::test_ambiguous_candidates_render_aligned_columns"
 T_WIDTH_CTRL = T_SAFETY + "::TestColumnAlignment::test_display_width_counts_escaped_control_chars"
 T_DOUBLE_ESCAPE = (
     T_SAFETY + "::TestNoDoubleEscaping::test_settings_edit_failure_keeps_brackets_literal"
@@ -325,7 +326,19 @@ MUTATIONS: tuple[Mutation, ...] = (
                 "    return len(text)",
             ),
         ),
-        (T_WIDTH, T_WIDTH_CTRL),
+        (T_WIDTH, T_WIDTH_CTRL, T_WIDTH_CALLSITE),
+    ),
+    Mutation(
+        "M24 删掉 _padding 生产调用点（只留 helper 自证）",
+        (
+            (
+                INTERACTIVE,
+                '                f"{_padding(cand.bundle_id, width)}  {display_text(cand.name)}  '
+                '({display_text(cand.attribution)})[/yellow]"',
+                '                f"  {display_text(cand.name)}  ({display_text(cand.attribution)})[/yellow]"',
+            ),
+        ),
+        (T_WIDTH_CALLSITE,),
     ),
 )
 

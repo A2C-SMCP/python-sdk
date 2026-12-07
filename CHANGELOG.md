@@ -1046,7 +1046,7 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   本地 helper 还要求函数体真的调用了安全出口），新增裸插值即红；
   真实 sink 用例 `test_markup_safety.py` 覆盖 `[/]` / `[red]` / 反斜杠 / ESC / NUL / 方向覆写向量、
   账本键、多 scope 前缀、方向覆写、输入选择器与候选列对齐，并配正负对照；
-  `scripts/mutation_cli_markup.py` 变异矩阵 **23/23 KILLED**。
+  `scripts/mutation_cli_markup.py` 变异矩阵 **24/24 KILLED**。
 
 ## [0.4.0] - 2026-08-25
 
