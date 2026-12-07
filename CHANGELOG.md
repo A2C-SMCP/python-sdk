@@ -1087,6 +1087,56 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   账本键、多 scope 前缀、方向覆写、输入选择器与候选列对齐，并配正负对照；
   `scripts/mutation_cli_markup.py` 变异矩阵 **24/24 KILLED**。
 
+### Fixed（#316 Agent 自动重连使用过期认证凭据）
+
+- **Agent 自动重连凭据刷新（#316，镜像 rust 另案）**：`SMCPAgentClient` / `AsyncSMCPAgentClient` 的
+  `connect_to_server` 此前在连接前**一次性求值** `get_connection_auth()` / `get_connection_headers()` 并把
+  静态 dict 传给 python-socketio；自动重连复用 `connection_auth`，token TTL 到期后重连持续 `auth_failed`
+  → namespace 未连上 → 工具调用抛 `BadNamespaceError`。现改为传 provider **bound method**（callable），由
+  socketio 在**每次连接尝试时**求值：`headers` 每 `connect()` 起点、`auth` 每次成功建立 Engine.IO 连接
+  （namespace CONNECT 之前；未建链不调用）。`**kwargs` 仍在末尾——调用方显式 `auth=` / `headers=` 覆盖优先，
+  且此时 provider 对应方法不再被调用（行为变化）。
+- **重连尝试中传输层异常不再杀死重连**（审查 🔴）：provider 在 `connect()` 内求值（如
+  `get_connection_headers`），可能抛 `TimeoutError` / `httpx.ConnectError` / `aiohttp.ClientError` 等
+  传输层异常——非内建 `ConnectionError` 子类，上游重连循环只吞 `ConnectionError` / `ValueError` ⇒
+  重连线程/任务死亡、永久失联。现 `connect()` 覆写**仅当本次调用来自重连循环且异常属传输族**
+  （`ConnectionError` / `TimeoutError` + `httpx` / `httpcore` / `requests` / `urllib3` / `aiohttp`
+  模块内异常；`utils/reconnect.py` 共享 allow-list）时规整为 socketio `ConnectionError` 让重试继续
+  （次数受 `reconnection_attempts` 控制，缺省 0 = 不限），WARNING 只记 `type(e).__name__`（不带
+  `exc_info`，消息可能含宿主数据）；首连 / 宿主手工连接、裸 `OSError` 的本地错误子类
+  （`FileNotFoundError` / `PermissionError`，重试不会自愈；以及裸 `ssl.SSLError` / `socket.gaierror`
+  这类 DNS/TLS 错误，通常已被 requests/httpx 包装）以及非传输族编程错误（`TypeError` 等）一律原样
+  逃出——可见优于无限静默重试（例外：`RuntimeError` 属既有握手异常族，循环内按 Y10 规整；`ValueError`
+  由上游吞掉后重试）。`in_reconnect_loop` 的启动竞态兜底改用上游
+  `socketio.base_client.reconnecting_clients` 列表按对象身份判定（上游在首拍 `connect()` 前 append、
+  结束/放弃时 remove），消除 sync 侧「负随机延迟 ⇒ 线程在 `_reconnect_task` 赋值前进入 connect」导致的
+  **异常分类**竞态（该启动窗口内宿主 `disconnect()` 的中止语义仍是既有边界，见下）。
+- **`reconnecting_clients` 陈旧条目清理**（审查 🔴）：上游 `_handle_reconnect` 在入口 append、循环结束后
+  remove，但**没有 try/finally**——本单刻意放行的非传输族异常逃出循环会跳过 remove。现
+  `forget_finished_reconnect_task` 在清死任务引用**之前**按对象身份清除该 client 的注册表残留（死任务仍
+  占位 ⇒ 上游不会在此期间启动新循环，顺序安全），杜绝后续手工连接被误判为「重连尝试」（4008 不再还原为
+  `ProtocolVersionError`、传输异常被错误规整）。补 sync + async 确定性回归（真实 `_handle_reconnect` +
+  TypeError 逃出）与三条探针（首连传输异常原样冒出 / 4008 仍归 `ProtocolVersionError` / 注册表已清）。
+- **provider 契约文档化**（`docs/guides/agent-guide.md` + `AgentAuthProvider` / `connect_to_server` docstring）：
+  自定义 provider 示例改为 `get_connection_auth` 返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，
+  删除陈旧 `Authorization` 示例）；补求值时机表、「需缓存/自带超时、异常不内嵌 secret、不得回调 client」
+  与**线程/循环语境**（sync 自动重连在 socketio 后台线程、async 在事件循环）契约。
+- **显式 `auth=`/`headers=` 的静态值不会刷新**：覆盖 provider 时该值被 socketio 缓存并在每次自动重连原样
+  复用（等同重新引入本 bug）——文档明示，轮换凭据必须走 provider（callable）。
+- **异常语义按方法 / 路径不同（与上游版本相关）**：`get_connection_headers` 在每次 `connect()` 起点求值——
+  首连异常原样冒出；自动重连循环内仅**传输族**异常被规整（见上），其余（编程错误）逃出。
+  `get_connection_auth` 在上游 Engine.IO 建链处理器内求值、异常**不经过 SDK**：锁定版本 python-engineio
+  4.12.3 下处理器异常被吞，表现为约 1 秒后通用 socketio `ConnectionError`；engineio ≥ 4.14 包装重抛为
+  `ConnectionError('Connect handler failed')`（升级另案 **#318**）。两种形态都只废掉当次尝试，下一次重试
+  重新求值。依赖不升级。
+- **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
+  强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
+  补「瞬时 provider 失败自愈」「headers 传输异常自愈」用例（失败注入已消费、headers 多次求值，且服务端
+  `on_connect` 观测到首连 `X-Route: r1` → 重连 `X-Route: r2`，钉线上取值而非仅调用计数）；
+  「首次连接 provider 抛错」用例；单测钉 bound method 形态、provider 轮换取值、显式覆盖（provider 不再被
+  急切调用）、`auth=None`、首连异常原生透传、传输族 allow-list 与「循环内非传输族原样逃出」、
+  `reconnecting_clients` 竞态兜底。
+
 ## [0.4.0] - 2026-08-25
 
 > **A2C-SMCP 协议 v0.4.0 GA 实现**。SDK 包版本 `0.4.0`，`PROTOCOL_VERSION` 同步为 `0.4.0`。

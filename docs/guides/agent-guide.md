@@ -97,18 +97,23 @@ auth = DefaultAgentAuthProvider(
 from a2c_smcp.agent import AgentAuthProvider, AgentConfig
 
 class MyAuthProvider(AgentAuthProvider):
-    def __init__(self, agent_id: str, office_id: str):
+    def __init__(self, agent_id: str, office_id: str, signer):
         self._agent_id = agent_id
         self._office_id = office_id
+        self._signer = signer  # 任一能返回当前 token 的签发器（示例注入）
 
     def get_agent_id(self) -> str:
         return self._agent_id
 
     def get_connection_auth(self) -> dict | None:
-        return {"token": "my_custom_token"}
+        # 返回**当前可用**的凭据（带 TTL 的签发器在这里取新值）。
+        # #112 起连接面鉴权只走 Socket.IO CONNECT 的 auth dict（字段名默认 ``token``），
+        # **不要**再往 HTTP headers 放 ``Authorization``。
+        return {"token": self._signer.current_token()}
 
     def get_connection_headers(self) -> dict[str, str]:
-        return {"Authorization": "Bearer my_token"}
+        # 仅**路由**类 header（与鉴权无关）。需要租户/链路标记时放这里。
+        return {"X-Tenant-Id": "t1"}
 
     def get_agent_config(self) -> AgentConfig:
         return AgentConfig(
@@ -116,6 +121,42 @@ class MyAuthProvider(AgentAuthProvider):
             office_id=self._office_id
         )
 ```
+
+**provider 契约（#316）**：`get_connection_auth` / `get_connection_headers` 由 SDK 以 **bound method**
+交给 python-socketio，在**每次连接尝试时**求值，因此必须返回**当前**凭据（token 过期后能拿到新值）：
+
+| 方法 | 求值时机 |
+|------|----------|
+| `get_connection_headers` | 每次 `connect()` 调用起点 |
+| `get_connection_auth` | 每次**成功建立 Engine.IO 连接**时（namespace CONNECT 之前）；未建链的尝试不调用 |
+
+实现要求：
+
+- **必须自带缓存 / 刷新 / 超时**：该方法会在自动重连循环里被反复调用（间隔由 `reconnection_delay` 控制）；
+  不要在调用内做无界阻塞（如同步网络取 token 无超时），也不要每次全新签发造成抖动。
+- **注意调用线程 / 事件循环**：**sync** 客户端的首连在宿主调用线程上求值，**自动重连在 socketio 的重连后台线程**
+  上求值；**async** 客户端恒在事件循环内。provider 内的可变状态（token 缓存 / `requests.Session` /
+  线程亲和的签发器）必须线程安全（或按线程隔离）。
+- **异常语义（按方法 / 路径不同）**：
+  - `get_connection_headers` 在每次 `connect()` 起点求值：**首连**时其异常原样冒出（SDK 不包装）；
+    **自动重连循环内**，SDK 只把**传输层异常族**（`ConnectionError` / `TimeoutError`，以及 `httpx` /
+    `httpcore` / `requests` / `urllib3` / `aiohttp` 模块内的异常）规整为 socketio `ConnectionError`，让循环
+    按 `reconnection_attempts` / 退避继续重试（缺省 0 = 不限次数）；其余异常原样逃出、不被吞——裸 `OSError`
+    的其它子类（`FileNotFoundError` / `PermissionError` 等本地错误，重试不会自愈；以及裸 `ssl.SSLError` /
+    `socket.gaierror` 这类 DNS/TLS 错误，通常已被 requests/httpx 包装）与 `TypeError` 等编程错误同样逃出
+    （例外：`RuntimeError` 属既有握手异常族，循环内仍按 Y10 契约规整；`ValueError` 由上游循环自行吞掉后
+    重试）。一次瞬时传输失败不会终结自愈，bug 也不会被静默重试掩盖。
+  - `get_connection_auth` 在上游 Engine.IO 建链处理器内求值，异常**不经过 SDK**：锁定版本 python-engineio
+    4.12.3 下处理器异常被上游吞掉，表现为约 1 秒后一个通用的 socketio `ConnectionError`（重连循环按可重试
+    处理）；engineio ≥ 4.14 起处理器异常包装重抛为 `ConnectionError('Connect handler failed')`（升级见 #318）。
+    两种形态都只废掉**当次尝试**，下一次重试会重新求值。
+  - 异常消息中**不得内嵌 token / secret**（可能进日志）。
+- **不得回调 client**：provider 不得调用同一个 `SMCPAgentClient` / `AsyncSMCPAgentClient` 的任何连接/事件方法
+  （会与 socketio 连接循环重入）。
+- **显式覆盖的静态值不会刷新**：调用 `connect_to_server(url, auth=..., headers=...)` 时，显式参数**优先**于
+  provider 且 provider 对应方法**不会被调用**（`auth=None` 表示本次连接不带 auth dict）；但显式传入的是
+  **一次性静态值**，socketio 会缓存它并在之后每次自动重连**原样复用**——轮换凭据请走 provider（callable），
+  否则等同重新引入 #316。
 
 ## 事件处理
 
