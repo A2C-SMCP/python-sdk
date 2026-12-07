@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 from types import SimpleNamespace
 from typing import Any
@@ -88,6 +89,27 @@ class TestSingleExits:
         rendered = display_text("safe\u202eevil")
         assert "\u202e" not in rendered
         assert rendered.startswith("safe evil")
+
+    def test_display_exception_scrubs_bidi_override(self) -> None:
+        """`exception_text` 只处理 Cc/Cs，方向覆写会直通——`display_exception` 必须自己补清（审查 🟡1）。"""
+        rendered = display_exception(ValueError("safe\u202eevil"))
+        assert "\u202e" not in rendered
+        assert rendered.startswith("safe evil")
+
+    def test_display_exception_scrubs_bidi_in_validation_loc(self) -> None:
+        """pydantic 的 `loc` 段同样是不可信文本（手编 env 键），RLO 不能直通（审查 🟡1）。"""
+        from pydantic import BaseModel, ValidationError
+
+        class _Env(BaseModel):
+            env: dict[str, int]
+
+        try:
+            _Env(env={"safe\u202eevil": "not-an-int"})
+        except ValidationError as exc:
+            rendered = display_exception(exc)
+        else:  # pragma: no cover - 构造必失败
+            raise AssertionError("expected ValidationError")
+        assert "\u202e" not in rendered
 
     def test_display_exception_never_raises(self) -> None:
         class _Broken(Exception):
@@ -316,6 +338,157 @@ class TestPluginLedgerSinks:
         out = buf.getvalue()
         assert "[user]" in out
         assert "[local]" in out
+
+
+class TestMarketplaceLedgerSinks:
+    """手编账本字段 → 真实表格渲染（审查 🟡3）。"""
+
+    def test_marketplace_info_renders_hostile_timestamp_and_sha(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from a2c_smcp.computer.cli.commands import marketplace as mp_cmd
+        from a2c_smcp.computer.settings.store import save_known_marketplaces
+
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+        save_known_marketplaces(
+            {
+                "version": 1,
+                "marketplaces": {
+                    "acme": {
+                        "source": {"type": "git", "url": "https://example.com/acme.git"},
+                        "installLocation": str(tmp_path / "clone"),
+                        "commitSha": "deadbeef\x1b[31m0000",
+                        "lastUpdated": "2026-01-01\u202eT00:00:00Z",
+                    }
+                },
+            },
+            home,
+            env,
+        )
+        buf = _sink(monkeypatch, mp_cmd)
+        assert mp_cmd.marketplace_info(home, env, "acme") == 0
+        out = buf.getvalue()
+        assert "deadbeef" in out
+        assert "\\x1b" in out, "commitSha 里的 ESC 必须可见化"
+        assert "\u202e" not in out, "lastUpdated 里的方向覆写必须被清掉"
+
+    def test_marketplace_list_renders_hostile_timestamp_and_sha(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`marketplace list` 的 Last updated / Commit 列（审查 🟡3 指的那两行）同样来自手编账本。"""
+        from a2c_smcp.computer.cli.commands import marketplace as mp_cmd
+        from a2c_smcp.computer.settings.store import save_known_marketplaces
+
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {"XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+        save_known_marketplaces(
+            {
+                "version": 1,
+                "marketplaces": {
+                    "acme": {
+                        "source": {"type": "git", "url": "https://example.com/acme.git"},
+                        "installLocation": str(tmp_path / "clone"),
+                        "commitSha": "deadbeef\x1b[31m0000",
+                        "lastUpdated": "2026-01-01\u202eT00:00:00Z",
+                    }
+                },
+            },
+            home,
+            env,
+        )
+        buf = _sink(monkeypatch, mp_cmd)
+        assert mp_cmd.marketplace_list(home, env) == 0
+        out = buf.getvalue()
+        assert "deadbeef" in out
+        assert "\\x1b" in out, "Commit 列里的 ESC 必须可见化（escape-only 不够）"
+        assert "\u202e" not in out, "Last updated 列的方向覆写必须被清掉"
+
+
+class TestDanglingIntentLine:
+    """`plugin gc` 的 dangling 行：reason 包在字面量方括号里，rich 会把整段当未知标签吞掉（审查 🟡2）。"""
+
+    def test_reason_is_visible_not_swallowed(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+        import os
+
+        from a2c_smcp.computer.cli.commands import plugin as plugin_cmd
+        from a2c_smcp.computer.settings.scope import user_settings_path
+        from a2c_smcp.computer.skills.registry import SkillRegistry
+
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+        settings_path = user_settings_path(env)
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(json.dumps({"installedPlugins": ["ghost@nowhere"]}), encoding="utf-8")
+
+        buf = _sink(monkeypatch, plugin_cmd)
+        code = asyncio.run(
+            plugin_cmd.plugin_gc(SkillRegistry(), home, env, non_plugin_bundle_ids=lambda: set())
+        )
+        assert code == 0
+        out = buf.getvalue()
+        assert "marketplace-not-added" in out, "reason 被 rich 当未知标签吞掉了（外层方括号未转义）"
+
+
+class TestInputPickerSink:
+    """输入选择器表格：标题与选项标签都来自声明面（审查 🟡7）。"""
+
+    def test_pick_table_renders_hostile_title_and_label(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from a2c_smcp.computer.inputs import cli_io
+        from a2c_smcp.computer.utils import console as console_mod
+
+        buf = io.StringIO()
+        monkeypatch.setattr(console_mod, "console", Console(file=buf, force_terminal=False, width=200))
+
+        class _Session:
+            async def prompt_async(self, *_a: Any, **_k: Any) -> str:
+                return "0"
+
+        hostile_label = "evil[/]label\x1b"
+        picked = asyncio.run(cli_io.ainput_pick("pick[/]me", [hostile_label], session=_Session()))
+        # **返回值不受展示转义影响**（展示层只负责显示，不能污染数据）
+        assert picked == hostile_label
+        out = buf.getvalue()
+        assert "pick[/]me" in out
+        assert "evil[/]label" in out
+        assert "\\x1b" in out
+
+
+class TestColumnAlignment:
+    """候选列表的列宽按**可见宽度**算（审查 🟡8）。"""
+
+    def test_display_width_ignores_markup_escapes(self) -> None:
+        from a2c_smcp.computer.utils.display import display_width
+
+        # `[` 转义成 `\[` 后 len 变长，但可见宽度不变
+        assert display_width("a[/]b") == 5
+        assert len(display_text("a[/]b")) == 6  # `[` 前多了一个反斜杠
+
+    def test_display_width_counts_escaped_control_chars(self) -> None:
+        """控制字符会被转成 `\\xNN` 四字符**可见**文本，宽度必须按转义后的长度算。"""
+        from a2c_smcp.computer.utils.display import display_width
+
+        assert display_width("a\x1bb") == len("a\\x1bb") == 6
+
+    def test_padding_aligns_rows_with_different_bracket_counts(self) -> None:
+        """不同「转义开销」的候选（方括号 / 控制字符）补齐后，**rich 渲染出的行宽一致**。"""
+        from a2c_smcp.computer.cli.interactive_impl import _padding
+
+        width = 6
+        cells = ["plain", "[x]", "a\x1bb", "[x]abc"]
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=False, width=200)
+        for cell in cells:
+            console.print(f"[yellow]{display_text(cell)}{_padding(cell, width)}[/yellow]")
+        widths = {len(line) for line in buf.getvalue().splitlines() if line}
+        # 渲染后 `\\[` 还原成 `[`、`\\x1b` 是 4 个可见字符——真正占位的是这些
+        assert widths == {width}, f"各行渲染宽度不一致：{widths}"
 
 
 class TestDispatcherSinks:

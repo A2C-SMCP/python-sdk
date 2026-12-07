@@ -784,7 +784,9 @@ async def plugin_gc(
         else:
             status = "diagnosed only (confirm in REPL or pass --prune-dangling)"
         console.print(
-            f"[yellow]⚠ dangling intent {escape(str(pid))} [{escape(str(reason))}] — {status}; "
+            # 外层方括号必须**一起**转义：rich 会把 `[marketplace-not-added]` 当成未知标签整段吞掉
+            # （实测输出里 reason 直接消失），只转义内层值不够。
+            f"[yellow]⚠ dangling intent {escape(str(pid))} {escape(f'[{reason}]')} — {status}; "
             f"{escape(_DANGLING_HINTS.get(reason, ''))}[/yellow]"  # markup-safe: status 为上方三分支的固定字面量
         )
     for pid in recoverable:

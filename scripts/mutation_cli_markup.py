@@ -66,6 +66,14 @@ T_IDENTITY = T_SAFETY + "::TestExceptionLines::test_identity_reset_failure_with_
 T_STATUS_TABLE = T_SAFETY + "::TestTableCells::test_print_status_renders_hostile_cells"
 T_OK_HELPER = T_SAFETY + "::TestDispatcherSinks::test_plugin_ok_helper_escapes"
 T_HELP = T_SAFETY + "::TestDispatcherSinks::test_help_unknown_namespace_escapes"
+T_EXC_BIDI = T_SAFETY + "::TestSingleExits::test_display_exception_scrubs_bidi_override"
+T_EXC_BIDI_LOC = T_SAFETY + "::TestSingleExits::test_display_exception_scrubs_bidi_in_validation_loc"
+T_DANGLING = T_SAFETY + "::TestDanglingIntentLine::test_reason_is_visible_not_swallowed"
+T_MP_LEDGER = T_SAFETY + "::TestMarketplaceLedgerSinks::test_marketplace_list_renders_hostile_timestamp_and_sha"
+T_MP_INFO = T_SAFETY + "::TestMarketplaceLedgerSinks::test_marketplace_info_renders_hostile_timestamp_and_sha"
+T_PICKER = T_SAFETY + "::TestInputPickerSink::test_pick_table_renders_hostile_title_and_label"
+T_WIDTH = T_SAFETY + "::TestColumnAlignment::test_padding_aligns_rows_with_different_bracket_counts"
+T_WIDTH_CTRL = T_SAFETY + "::TestColumnAlignment::test_display_width_counts_escaped_control_chars"
 T_DOUBLE_ESCAPE = (
     T_SAFETY + "::TestNoDoubleEscaping::test_settings_edit_failure_keeps_brackets_literal"
 )
@@ -74,7 +82,7 @@ T_HELPER_TEXT = (
     "tests/unit_tests/computer/cli/test_markup_guard.py::TestSingleExitBodies::test_display_text_body_keeps_both_steps"
 )
 T_HELPER_EXC = (
-    "tests/unit_tests/computer/cli/test_markup_guard.py::TestSingleExitBodies::test_display_exception_body_keeps_both_steps"
+    "tests/unit_tests/computer/cli/test_markup_guard.py::TestSingleExitBodies::test_display_exception_body_keeps_three_steps"
 )
 T_HELPER_REPL = (
     "tests/unit_tests/computer/cli/test_markup_guard.py::TestSingleExitBodies::test_repl_failure_line_keeps_redaction_and_escape"
@@ -101,13 +109,19 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         "M3 单一出口 display_exception 去掉 markup 转义",
-        ((DISPLAY, "    return escape(exception_text(exc))", "    return exception_text(exc)"),),
-        (T_SINGLE_EXIT_EXC, T_HELPER_EXC),
+        ((DISPLAY, "    return escape(_scrub_spoofing_chars(exception_text(exc)))", "    return exception_text(exc)"),),
+        (T_SINGLE_EXIT_EXC, T_HELPER_EXC, T_EXC_BIDI, T_EXC_BIDI_LOC),
     ),
     Mutation(
         "M4 单一出口 display_exception 回退 str(exc)（丢脱敏）",
-        ((DISPLAY, "    return escape(exception_text(exc))", "    return escape(str(exc))"),),
-        (T_IDENTITY, T_SINGLE_EXIT_EXC),
+        (
+            (
+                DISPLAY,
+                "    return escape(_scrub_spoofing_chars(exception_text(exc)))",
+                "    return escape(str(exc))",
+            ),
+        ),
+        (T_IDENTITY, T_SINGLE_EXIT_EXC, T_EXC_BIDI, T_EXC_BIDI_LOC),
     ),
     Mutation(
         "M5 settings 错误 printer 去掉 escape",
@@ -265,7 +279,53 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (CLI_IO, "    table = Table(title=display_text(message))", "    table = Table(title=message)"),
         ),
-        (T_GUARD,),
+        (T_GUARD, T_PICKER),
+    ),
+    Mutation(
+        "M20 display_exception 去 Cf 清洗（方向覆写直通）",
+        (
+            (
+                DISPLAY,
+                "    return escape(_scrub_spoofing_chars(exception_text(exc)))",
+                "    return escape(exception_text(exc))",
+            ),
+        ),
+        (T_EXC_BIDI, T_EXC_BIDI_LOC),
+    ),
+    Mutation(
+        "M21 dangling 行外层方括号不转义（reason 被当标签吞掉）",
+        (
+            (
+                PLUGIN,
+                "{escape(f'[{reason}]')}",
+                "[{escape(str(reason))}]",
+            ),
+        ),
+        (T_DANGLING,),
+    ),
+    Mutation(
+        "M22 marketplace 账本 lastUpdated/sha 退回 escape（不清 Cc/Cf）",
+        (
+            (
+                MARKETPLACE,
+                '            display_text(rec.get("lastUpdated") or "—"),\n'
+                '            display_text(sha[:10]) if sha else "—",',
+                '            escape(str(rec.get("lastUpdated") or "—")),\n'
+                '            escape(sha[:10]) if sha else "—",',
+            ),
+        ),
+        (T_MP_LEDGER,),
+    ),
+    Mutation(
+        "M23 列宽按转义后长度算（可见列错位）",
+        (
+            (
+                DISPLAY,
+                "    return len(_escape_controls_keep_whitespace(text))",
+                "    return len(text)",
+            ),
+        ),
+        (T_WIDTH, T_WIDTH_CTRL),
     ),
 )
 

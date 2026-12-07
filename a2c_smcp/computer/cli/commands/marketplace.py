@@ -652,8 +652,8 @@ def marketplace_list(home: Path, env: Mapping[str, str] | None, *, json_output: 
             escape(url),
             "✓" if nm in trusted else "—",
             "on" if rec.get("autoUpdate") else "off",
-            escape(str(rec.get("lastUpdated") or "—")),
-            escape(sha[:10]) if sha else "—",
+            display_text(rec.get("lastUpdated") or "—"),
+            display_text(sha[:10]) if sha else "—",
         )
     console.print(table)
     return EXIT_OK

@@ -41,6 +41,7 @@ from a2c_smcp.computer.cli.utils import (
     console,
     display_exception,
     display_text,
+    display_width,
     parse_kv_pairs,
     print_mcp_config,
     print_status,
@@ -79,6 +80,11 @@ class _Session(Protocol):
     async def prompt_async(self, *_: str, **__: Any) -> str: ...
 
 
+def _padding(value: object, width: int) -> str:
+    """按**可见宽度**补齐的空格串（`display_text` 给 `[` 加的反斜杠不占显示宽）。"""
+    return " " * max(0, width - display_width(value))
+
+
 def _resolve_or_report(comp: Computer, token: str, *, settings_flag_path: Path | None) -> str | None:
     """人机面寻址：token → **bundle_id**，未命中 / 多命中打印诊断并返回 ``None``（#143 / R4）。
 
@@ -95,12 +101,12 @@ def _resolve_or_report(comp: Computer, token: str, *, settings_flag_path: Path |
             f"[yellow]⚠ 有 {len(e.candidates)} 个 server 叫 '{display_text(token)}' / {len(e.candidates)} servers named "
             f"'{display_text(token)}':[/yellow]",
         )
-        # 宽度按**转义后**的长度算：bundle_id 含 `[` / 控制字符时 display_text 会加长，按原长补齐会错位。
-        width = max(len(display_text(c.bundle_id)) for c in e.candidates)
+        # 列宽按**可见宽度**算：display_text 给 `[` 加的反斜杠不占显示宽度，否则含方括号的行会短一截。
+        width = max(display_width(c.bundle_id) for c in e.candidates)
         for cand in sorted(e.candidates, key=lambda c: c.bundle_id):
             console.print(
-                f"[yellow]   {display_text(cand.bundle_id):<{width}}  {display_text(cand.name)}  "
-                f"({display_text(cand.attribution)})[/yellow]"
+                f"[yellow]   {display_text(cand.bundle_id)}"
+                f"{_padding(cand.bundle_id, width)}  {display_text(cand.name)}  ({display_text(cand.attribution)})[/yellow]"
             )
         console.print("[yellow]请用 bundle_id 重试 / Retry with a bundle_id[/yellow]")
     except TargetNotFoundError:

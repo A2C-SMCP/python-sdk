@@ -31,8 +31,10 @@ from a2c_smcp.utils.git_url import escape_unsafe_chars
 _KEEP_WHITESPACE = frozenset("\n\t")
 
 #: 直接替换为空格（而非转义）的字符类别：Cf（方向覆写 RLO / 零宽控制）+ Zl/Zp（行 / 段分隔符）。
-#: 与 ``settings.schema.scrub_diagnostic_chars`` 同口径（#293）——这些字符不可见却会伪造显示顺序，
-#: 留着「可见化」也没有诊断价值。
+#: 这些字符不可见却会伪造显示顺序，留着「可见化」也没有诊断价值。
+#: 与 ``settings.schema.scrub_diagnostic_chars``（#293，Cc/Cs + 显式方向/行分隔**码位表**）**不是**
+#: 同一判据：那边是诊断散文面（连 Cc 也变空格），本处保留 Cc 的可见转义、且覆盖**全部** Cf。
+#: 两者共有的只是「不可见/方向字符要清掉」这条原则；码位表的单一权威收敛见 follow-up。
 _SCRUB_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
 
 _WHITESPACE_SPLIT = re.compile(r"([\n\t])")
@@ -77,13 +79,25 @@ def display_text(value: object) -> str:
     return escape(_escape_controls_keep_whitespace(text))
 
 
+def display_width(value: object) -> int:
+    """
+    展示文本的**可见宽度**（不含 markup 转义引入的反斜杠）/ Visible width of a display value.
+
+    ``display_text`` 会把 ``[`` 转成 ``\\[``（多一个反斜杠），但该反斜杠在终端上**不渲染**。按
+    ``len(display_text(x))`` 对齐表格列时，值里方括号多的那几行会短一截；本函数给出真实可见宽度。
+    """
+    text = _scrub_spoofing_chars(str(value))
+    return len(_escape_controls_keep_whitespace(text))
+
+
 def display_exception(exc: BaseException) -> str:
     """
     异常回显的**展示安全出口**（#310）/ Safe exception text for display.
 
     :func:`~a2c_smcp.utils.diagnostics.exception_text` 负责脱敏（pydantic ``input_value`` / git URL
-    userinfo / 路径 token 不外泄），但**不做** markup 转义；本函数在其上补 :func:`rich.markup.escape`。
-    控制字符与方向覆写已由 ``exception_text`` 内部的诊断清洗处理，此处不重复。
+    userinfo / 路径 token 不外泄），但**不做** markup 转义，也**不处理 Cf 族**（方向覆写 / 零宽；它只经
+    ``escape_unsafe_chars`` 处理 Cc/Cs）。故本函数补两步：:func:`_scrub_spoofing_chars` 清 Cf/Zl/Zp，
+    :func:`rich.markup.escape` 中和 markup。
 
     函数自身绝不抛（错误回显若二次抛出会顶替原异常）。
 
@@ -95,4 +109,4 @@ def display_exception(exc: BaseException) -> str:
     """
     from rich.markup import escape  # 惰性（同上）
 
-    return escape(exception_text(exc))
+    return escape(_scrub_spoofing_chars(exception_text(exc)))

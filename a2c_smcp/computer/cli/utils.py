@@ -29,6 +29,7 @@ from a2c_smcp.computer.utils import console as console_util
 # 此处以「as 同名」显式 re-export，供各 CLI 命令模块 `from ...cli.utils import display_text` 使用。
 from a2c_smcp.computer.utils.display import display_exception as display_exception
 from a2c_smcp.computer.utils.display import display_text as display_text
+from a2c_smcp.computer.utils.display import display_width as display_width
 from a2c_smcp.smcp import SMCPTool
 
 # 使用全局 Console（引用模块属性，便于后续动态切换）

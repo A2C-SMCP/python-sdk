@@ -60,8 +60,26 @@ SAFE_IMPORT_SOURCES: dict[str, frozenset[str]] = {
     "a2c_smcp.computer.cli.utils": frozenset({"display_text", "display_exception"}),
 }
 
-#: 本仓内自证的「返回已转义文本」helper（按名放行，函数定义必须存在于同文件）。
-SAFE_LOCAL_HELPERS = frozenset({"_server_name_for_display"})
+#: 本仓内自证的「返回已转义文本」helper。放行条件：函数定义在**同文件**、且函数体里出现
+#: 安全出口调用（见 :func:`_verified_local_helpers`）——只按名字信任会让同名改写绕过守卫。
+SAFE_LOCAL_HELPERS = frozenset({"_server_name_for_display", "_padding"})
+
+
+def _verified_local_helpers(source: str, tree: ast.AST) -> frozenset[str]:
+    """筛出「定义在本文件、且函数体确实调用了安全出口」的本地 helper 名。
+
+    只看名字不够：把同名函数改写成直接返回原始值，守卫会继续放行。这里要求函数体（``get_source_segment``
+    取的**本函数**源码）里出现安全出口调用；``display_width`` 一并放行（它只返回 int）。
+    """
+    verified: set[str] = set()
+    tokens = ("escape(", "display_text(", "display_exception(", "display_width(")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in SAFE_LOCAL_HELPERS:
+            body = ast.get_source_segment(source, node) or ""
+            if any(token in body for token in tokens):
+                verified.add(node.name)
+    return frozenset(verified)
+
 
 #: 纯数值调用：结果只能是数字，不含 markup 字符。
 SAFE_COUNT_CALLS = frozenset({"len", "int", "float", "ord"})
@@ -110,7 +128,7 @@ def _is_safe_expr(node: ast.expr, safe_names: frozenset[str]) -> bool:
     if isinstance(node, ast.Call):
         func = node.func
         if isinstance(func, ast.Name):
-            return func.id in safe_names or func.id in SAFE_COUNT_CALLS or func.id in SAFE_LOCAL_HELPERS
+            return func.id in safe_names or func.id in SAFE_COUNT_CALLS
         # 限定形式只认 ``rich.markup.escape(...)``——`html.escape` / `obj.escape` 不算。
         return ast.unparse(func) in {"rich.markup.escape"}
     if isinstance(node, ast.JoinedStr):
@@ -189,13 +207,17 @@ def _table_object_names(tree: ast.AST) -> set[str]:
         elif value is not None:
             other.add(target.id)
 
+    params: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 _record(tgt, node.value)
         elif isinstance(node, ast.AnnAssign):
             _record(node.target, node.value)
-    return from_table - other
+        elif isinstance(node, ast.arg):
+            # 形参可以接住任意字符串（`def show(table)`），不能按同名赋值的类型豁免。
+            params.add(node.arg)
+    return from_table - other - params
 
 
 def _line_has_marker(lines: list[str], node: ast.AST) -> bool:
@@ -223,15 +245,23 @@ def _sink_arguments(node: ast.Call) -> list[tuple[str, ast.expr]]:
         out.extend(("console.log", arg) for arg in node.args)
     elif name == "add_row":
         out.extend(("Table.add_row", arg) for arg in node.args)
-    elif name == "add_column" and node.args:
-        # 列标题同样按 markup 渲染（当前全为字面量；动态化即是新洞）。
-        out.append(("Table.add_column", node.args[0]))
+    elif name == "add_column":
+        # 列标题（首个位置参数 = header）与 footer 都按 markup 渲染（header 已实测抛 MarkupError）。
+        if node.args:
+            out.append(("Table.add_column", node.args[0]))
+        out.extend(
+            (f"Table.add_column.{kw.arg}", kw.value) for kw in node.keywords if kw.arg in {"header", "footer"}
+        )
     elif name == "Table":
         out.extend(
             (f"Table.{kw.arg}", kw.value) for kw in node.keywords if kw.arg in {"title", "caption", "footer"}
         )
-    elif name == "Panel" and node.args:
-        out.append(("Panel.body", node.args[0]))
+    elif name == "Panel":
+        if node.args:
+            out.append(("Panel.body", node.args[0]))
+        # 标题/副标题同样走 markup（两者均已实测抛 MarkupError）。
+        out.extend(("Panel.title", kw.value) for kw in node.keywords if kw.arg == "title")
+        out.extend(("Panel.subtitle", kw.value) for kw in node.keywords if kw.arg == "subtitle")
     return out
 
 
@@ -247,7 +277,8 @@ def find_violations(*roots: Path) -> list[Violation]:
         tree = ast.parse(source, filename=str(path))
         rel = str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
         table_names = _table_object_names(tree)
-        safe_names = _safe_imported_names(tree)
+        # 安全名字 = 从安全来源导入的名字 + 本文件自证过的 helper。
+        safe_names = _safe_imported_names(tree) | _verified_local_helpers(source, tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 # ``table.title = f"...{x}"`` 也是 markup 通道（Table 标题在渲染时解析）。
@@ -345,39 +376,43 @@ class TestSingleExitBodies:
     整条收口建立在两个 helper 与 REPL 兜底上：调用点全部改成 `display_text(...)` 之后，若有人把 helper
     内部的 `escape` / `exception_text` 拿掉，所有调用点会**静默**退化——AST 守卫只看调用点，看不到函数体。
     这几个静态断言把「出口真的在转义」钉住（变异 M1/M3/M8 由此可被杀死）。
+
+    **只取目标函数自己的源码段**（`ast.get_source_segment`）：同模块/同文件别处也有同名调用，全文
+    substring 断言会被无关代码满足，等于没测。
     """
 
-    _UTILS = REPO_ROOT / "a2c_smcp" / "computer" / "utils" / "display.py"
+    _DISPLAY = REPO_ROOT / "a2c_smcp" / "computer" / "utils" / "display.py"
     _INTERACTIVE = CLI_ROOT / "interactive_impl.py"
 
+    @staticmethod
+    def _function_source(path: Path, name: str) -> str:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return ast.get_source_segment(source, node) or ""
+        raise AssertionError(f"{path.name} 里找不到函数 {name!r}")
+
     def test_display_text_body_keeps_both_steps(self) -> None:
-        source = self._UTILS.read_text(encoding="utf-8")
-        # 只看函数体：同模块还有其他函数，全文 substring 断言会被无关代码满足。
-        assert "text = _scrub_spoofing_chars(str(value))" in source, (
+        body = self._function_source(self._DISPLAY, "display_text")
+        assert "_scrub_spoofing_chars(str(value))" in body, (
             "`display_text` 必须先清掉方向覆写 / 零宽（Cf、Zl、Zp）：`safe\u202eevil` 会把终端后半行倒序显示。"
         )
-        assert "return escape(_escape_controls_keep_whitespace(text))" in source, (
+        assert "return escape(_escape_controls_keep_whitespace(text))" in body, (
             "`display_text` 必须同时做 markup 转义与**控制字符可见化**：只 `escape` 会放过 `\\x1b` / `\\x00`，"
             "只 `escape_unsafe_chars` 会让 `[/]` 直接抛 `MarkupError`。"
         )
 
-    def test_display_exception_body_keeps_both_steps(self) -> None:
-        source = self._UTILS.read_text(encoding="utf-8")
-        assert "return escape(exception_text(exc))" in source, (
-            "`display_exception` 必须同时做脱敏与 markup 转义：只 `escape(str(exc))` 会回显 pydantic "
-            "`input_value`（#289 🔴 回归），只 `exception_text` 会让恶意文本触发 `MarkupError`。"
+    def test_display_exception_body_keeps_three_steps(self) -> None:
+        body = self._function_source(self._DISPLAY, "display_exception")
+        assert "escape(_scrub_spoofing_chars(exception_text(exc)))" in body, (
+            "`display_exception` 必须：`exception_text` 脱敏（否则回显 pydantic `input_value`，#289 🔴 回归）"
+            " + `_scrub_spoofing_chars` 清方向覆写（`exception_text` 只处理 Cc/Cs）"
+            " + `escape` 中和 markup（否则恶意文本抛 `MarkupError`）。三者缺一即退化。"
         )
 
     def test_repl_failure_line_keeps_redaction_and_escape(self) -> None:
-        # **只看函数体**：同文件别处（`_print_degraded` 等）也有 `escape(exception_text(...))`，
-        # 全文 grep 会让「把本兜底改回裸 {exc}」照样绿（变异 M8 实测）。
-        source = self._INTERACTIVE.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        body = next(
-            ast.get_source_segment(source, node) or ""
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "_repl_failure_line"
-        )
+        body = self._function_source(self._INTERACTIVE, "_repl_failure_line")
         assert "display_exception(exc)" in body, (
             "REPL 分发兜底 `_repl_failure_line` 必须走单一出口 `display_exception`："
             "退回 `escape(str(exc))` 会回显 pydantic `input_value`（#289 🔴 回归），"
@@ -413,6 +448,16 @@ class TestGuardDetectsKnownBadShapes:
             ('console.log(f"x {name}")', "name"),
             # 非 rich 的 escape 不算安全出口
             ('console.print(f"{html.escape(name)}")', "html.escape(name)"),
+            # `escape(x)!r`：repr 在 escape 之后执行，方括号重新裸露（#310 实证的真缺陷形态）
+            ('console.print(f"[red]{escape(name)!r}[/red]")', "repr(escape(name))"),
+            # Panel 的标题 / 副标题
+            ('Panel("body", title=f"x {name}")', "name"),
+            ('Panel("body", subtitle=f"x {name}")', "name"),
+            # 列 footer
+            ('t.add_column("h", footer=f"x {name}")', "name"),
+            # 本地 helper 只按名字信任是假阴：同名但体内不转义必须被抓到
+            ('def _server_name_for_display(n):\n    return str(n)\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
         ],
     )
     def test_known_bad_shape_is_flagged(self, tmp_path: Path, snippet: str, expected_fragment: str) -> None:
@@ -433,6 +478,7 @@ class TestGuardDetectsKnownBadShapes:
             'console.print(f"[green]{len(rows)} rows[/green]")',
             'table.add_row("static", escape(name))',
             'table.add_row("static", "✓" if enabled else "—")',
+            'def _server_name_for_display(n):\n    return escape(repr(n))\n'
             'console.print(f"[dim]{_server_name_for_display(name)}[/dim]")',
             'console.print(f"[dim]{width}[/dim]")  # markup-safe: 固定宽度常量',
         ],
