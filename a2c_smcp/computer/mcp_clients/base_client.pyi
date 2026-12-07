@@ -61,6 +61,8 @@ class BaseMCPClient(ABC, Generic[ParamsT]):
     _initialize_result: InitializeResult | None
     # #247：initialize() 完成标志 + 意外终止收敛任务
     _session_ready: bool
+    # #317：传输层 read stream EOF/关闭（stdio 子进程退出）
+    _transport_eof: bool
     _converge_task: asyncio.Task | None
     _create_session_error: BaseException | None
     _connect_handshake_timeout: float | None
@@ -81,6 +83,7 @@ class BaseMCPClient(ABC, Generic[ParamsT]):
     async def _create_async_session(self) -> ClientSession: ...
     @property
     def is_session_usable(self) -> bool: ...
+    def _on_transport_eof(self) -> None: ...
     @property
     def initialize_result(self) -> InitializeResult | None: ...
     def set_connect_handshake_timeout(self, timeout: float | None) -> None: ...

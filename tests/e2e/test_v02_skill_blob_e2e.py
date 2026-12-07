@@ -28,15 +28,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sys
+from pathlib import Path
 
 import pytest
+from mcp import StdioServerParameters
 from socketio.exceptions import TimeoutError as SioTimeoutError
 
 from a2c_smcp.agent.errors import SMCPProtocolError
 from a2c_smcp.computer import Computer
 from a2c_smcp.computer.blob import BlobThresholds
+from a2c_smcp.computer.mcp_clients.model import StdioServerConfig
 from a2c_smcp.smcp import ErrorCode
 from a2c_smcp.utils.blob import drain_blob
+from a2c_smcp.utils.bundle_id import resolve_bundle_id
 from tests.e2e._skill_harness import (
     connect_agent_and_computer,
     running_server,
@@ -192,6 +197,60 @@ async def test_update_skills_live_refetch_loop(tmp_path, monkeypatch) -> None:
             # 授权拉取复核：两个 SKILL 均可见 / authoritative recheck
             after = await agent.get_skills("comp-upd")
             assert {"first-skill", "second-skill"} <= {s["name"] for s in after["skills"]}
+        finally:
+            await teardown(agent, computer)
+
+
+@pytest.mark.asyncio
+async def test_mcp_eager_discovery_after_join_emits_update_skills(tmp_path) -> None:
+    """#317 §4.4 eager 可见性（wire 级）：入房后 MCP server 才连接 → 成功枚举 MUST 发
+    server:update_skills → Server 广播 → Agent 自动重拉并看到新技能。"""
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "integration_tests"
+        / "computer"
+        / "mcp_servers"
+        / "fastmcp_skill_stdio_server.py"
+    )
+    assert fixture.exists(), f"fixture missing: {fixture}"
+    cfg = StdioServerConfig(
+        name="e2e-eager",
+        server_parameters=StdioServerParameters(command=sys.executable, args=[str(fixture)]),
+    )
+    bid = resolve_bundle_id(cfg)
+    expected = f"mcp:{bid}:fastmcp-demo"
+
+    skill_home = (tmp_path / "home").resolve()
+    skill_home.mkdir(parents=True, exist_ok=True)
+    computer = Computer(
+        name="comp-eager",
+        skill_home=skill_home,
+        mcp_servers={cfg},
+        auto_connect=False,
+        auto_reconnect=False,
+        blob_cache_root=tmp_path / "blob",
+    )
+    handler = _RecordingHandler()
+    async with running_server() as base:
+        agent, _comp_client = await connect_agent_and_computer(
+            base,
+            "e2e-skill-eager",
+            computer,
+            agent_id="robot-eager",
+            event_handler=handler,
+        )
+        try:
+            handler.received.clear()
+            assert computer.mcp_manager is not None
+            # 入房后显式 start 后连接的 MCP server → eager 首装 + server:update_skills 广播。
+            await computer.mcp_manager.astart_client(bid)
+            await asyncio.wait_for(handler.received.wait(), timeout=20)
+
+            assert expected in handler.last_skill_names, (
+                f"eager 首装未经 notify:update_skills 送达 / eager skill missing: {handler.last_skill_names}"
+            )
+            ret = await agent.get_skills("comp-eager")
+            assert expected in {s["name"] for s in ret["skills"]}
         finally:
             await teardown(agent, computer)
 

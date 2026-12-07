@@ -370,7 +370,11 @@ async def test_embed_with_placeholder_is_not_remounted_when_config_unchanged(
 
     import a2c_smcp.computer.mcp_clients.manager as manager_mod
 
-    monkeypatch.setattr(manager_mod, "client_factory", lambda config, message_handler=None: _FakeClient(config, message_handler))
+    monkeypatch.setattr(
+        manager_mod,
+        "client_factory",
+        lambda config, message_handler=None, **_kwargs: _FakeClient(config, message_handler),
+    )
 
     async with comp:
         assert comp.mcp_manager is not None

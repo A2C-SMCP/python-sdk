@@ -226,6 +226,8 @@ class TestLocalStateFirst:
         """无 Socket.IO 客户端仍更新窗口缓存 / 重物化 SKILL（对齐 #197 tools 路径的既定姿态）。"""
         computer = await _booted_computer(tmp_path)
         restaged: list[int] = []
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
 
         async def fake_windows() -> set[str]:
             return {"window://host/main"}
@@ -235,6 +237,9 @@ class TestLocalStateFirst:
 
         async def fake_restage(server_name: str | None = None) -> list[str]:
             restaged.append(1)
+            computer.skill_registry.register(
+                {"name": "mcp:srv:demo", "source": "mcp:srv", "uri": "skill://srv/demo", "path": str(pkg), "description": "d"}
+            )
             return ["mcp:srv:demo"]
 
         computer._acollect_window_uris = fake_windows  # type: ignore[method-assign]
@@ -246,6 +251,7 @@ class TestLocalStateFirst:
         await _settle_resources(computer)
 
         assert computer._windows_cache == {"window://host/main"}, "未入房间不代表本地窗口缓存应停滞"
+        # #317：缓存由 Registry 实时活跃投影提交（fake restage 已登记该 ref）
         assert computer._skills_cache == {"skill://srv/demo"}, "未入房间仍须物化 SKILL（否则入房后 get_skills 陈旧）"
         assert restaged == [1]
         await computer._skill_debouncer.aflush()  # 结算挂起的 SKILL 去抖窗口，避免遗留任务

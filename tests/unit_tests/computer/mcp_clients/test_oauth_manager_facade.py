@@ -197,6 +197,7 @@ def fake_as(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], dict[str, 
         config: Any,
         message_handler: Any = None,
         oauth_coordinator: OAuthCoordinator | None = None,
+        **kwargs: Any,
     ) -> BaseMCPClient:
         return client_factory(
             config,
@@ -305,6 +306,7 @@ class TestBoundedConnect:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -340,6 +342,7 @@ class TestBoundedConnect:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -604,6 +607,7 @@ class TestReviewFixes:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -789,6 +793,7 @@ class TestClearOAuth:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -847,6 +852,7 @@ class TestStaticAuthorizationStaticOnly:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -884,6 +890,7 @@ class TestStaticAuthorizationStaticOnly:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -969,6 +976,7 @@ class TestAuthClassificationThreePaths:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1006,6 +1014,7 @@ class TestAuthClassificationThreePaths:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1059,6 +1068,7 @@ class TestDiscoveryProbeAbsence:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1128,6 +1138,7 @@ class TestMetadataValidationFailureConvergesLaunch:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1169,6 +1180,7 @@ class TestMetadataValidationFailureConvergesLaunch:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1230,6 +1242,7 @@ class TestCrossOriginRedirectStopSurfaces:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1274,6 +1287,7 @@ class TestCrossOriginRedirectStopSurfaces:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1309,6 +1323,7 @@ class TestStaticOnlyConfigSwitch:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1352,6 +1367,7 @@ class TestStaticOnlyConfigSwitch:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,
@@ -1412,6 +1428,7 @@ class TestInteractiveFlowRedirectStop:
             config: Any,
             message_handler: Any = None,
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> BaseMCPClient:
             return client_factory(
                 config,

@@ -222,6 +222,41 @@ blob_handle = base64url( msgpack({
 - 新增 marketplace/user 源本地探测（启动 reconcile + 显式 refresh 入口；机制 SDK 自决，与 `window://` 探测同构）。**`user` 源探测含全部登记工作目录的 `<workdir>/.tfrobot/skills/` watcher**（能力发现层、全局并集、不随 active workdir 切换；见 §2.1 注与 CLI-UX §5.0/§5.1）。
 - 委托方法 `get_skills` / `get_skill` / `get_blob`（仿 `get_resources` 委托 `manager`，但委托 `SkillRegistry`/`staging`/`sandbox`）。
 
+**mcp 源生命周期发现（#317 / rust-sdk#308，v0.5.2）**：
+
+- **触发集**：首次连接（commit 成功）、显式 `start`/`restart`、断开后宿主再次 `start`/`restart`，
+  以及首次 `client:get_skills`。`manager` 在 client **提交活跃之后**发同步 `started`；`stop`/`remove`
+  与 keepalive 收敛 `error` 发 `stopped`/`unavailable`。Python 无 MCP 传输层自动重连，不在此实现。
+- **刷新单飞**：Computer 持一把 `asyncio.Lock` + pending（None = 全量），后台一次性 drain-to-idle
+  任务消费；`started`/通知只标脏，**绝不在 MCP 接收循环内 await 枚举**。
+- **移除 ≠ 孤儿（skill.md §5 最终语义）**：`manager.enumerate_skill_resources` 的 `OK` 是**唯一**
+  权威（成功完成的全量列表）；该列表中缺席的技能 → `unregister`（含已孤儿条目；重连不恢复，必须
+  重新出现在成功列表才重装）。`UNSUPPORTED_CAPABILITY`（未声明 resources）与
+  `CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页上限）**均不是成功列表** →
+  保留既有 refs，不移除、不标孤儿，`get_skill` 仍成功。孤儿只能由**确认断开**触发
+  （stop / keepalive-transport close / remove 停摘段），**去抖窗口 0ms（确认断开即标记）**；重连
+  成功枚举且仍声明 → 恢复。未出现在枚举快照的来源不构成移除/孤儿依据（无全量兜底）。
+  单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为 `临时目录 → 原子换入`，失败不删除旧包，
+  并在下次刷新时自愈两段 rename 的崩溃残留；单子资源读取设 30s 上限（不永久占住刷新锁）。
+- **通知**：移除/变更 → 轮末 `mark_dirty`（300ms debouncer）→ `server:update_skills`；
+  **eager 首装成功无条件通知**（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不
+  扰动 prompt）；**lazy 超时**的完成轮无论是否变化均补发。
+- **惰性退避**：同一 client 已枚举失败（`ENUMERATION_ERROR`/能力缺失）的来源在冷却期（30s）内
+  不参与惰性重试（避免永久坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；
+  lifecycle/通知触发的后台轮次不受此限。
+- **stdio 传输死亡**：stdio read stream 带 EOF/关闭 tap（`_EOFWatchReceiveStream`）——子进程被 kill/退出时
+  置传输死标记（`is_session_usable` 立即为假）并驱动既有收敛到 `error`；`astart` 对在册死 client
+  出册 + 幂等 `unavailable`（标孤儿）后重建。URI 集合比较以 **Registry 实时活跃投影**为准，每轮刷新
+  同步缓存（移除后同 client 重新声明可重装）。
+- **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
+  失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
+  不复用旧 token。`attach_mcp_manager` 解绑旧 manager callback（关闭归宿主）并解析 SKILL Home。
+- **停机**：`shutdown` 置 stopped 并取消刷新任务；停机后回调只标孤儿，不 emit、不再调度。
+- **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁**不做**（单写者
+  假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。同实例 `shutdown` 后再次
+  `boot_up` 的复用沿用既有 debouncer 语义（`shutdown` 已永久关闭 emit；registry 更新仍生效但不广播），
+  需要完整复用请重新构造 `Computer`。
+
 ### 5.2 mcp: 源枚举 `a2c_smcp/computer/mcp_clients/manager.py`
 
 范本：`list_resources`（`manager.py:455-480`，单页 cursor 透传）、`list_windows`（按 scheme 过滤 `window://`，`:519-544`）、`get_windows_details`（`resources/read`，`:546-571`）。

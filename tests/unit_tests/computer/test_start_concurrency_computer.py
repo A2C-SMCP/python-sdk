@@ -113,7 +113,7 @@ async def test_concurrent_starts_do_not_prompt_in_parallel(monkeypatch: pytest.M
     """★验收 5：3 个 server 并发启动、各引一个 input ⇒ resolver 最大并发恒为 1。"""
     spawned: list[_RecordingClient] = []
 
-    def factory(config: StdioServerConfig, message_handler: Any = None) -> _RecordingClient:
+    def factory(config: StdioServerConfig, message_handler: Any = None, **kwargs: Any) -> _RecordingClient:
         client = _RecordingClient(config, message_handler)
         spawned.append(client)
         return client

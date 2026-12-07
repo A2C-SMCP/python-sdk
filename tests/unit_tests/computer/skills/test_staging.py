@@ -33,8 +33,19 @@ import pytest
 from mcp.types import BlobResourceContents, ReadResourceResult, Resource, TextResourceContents
 
 import a2c_smcp.computer.skills.staging as staging_mod
+from a2c_smcp.computer.mcp_clients.skill_enumeration import (
+    SkillEnumerationStatus,
+    SkillResourceEnumeration,
+    SkillSourceEnumeration,
+)
 from a2c_smcp.computer.skills.registry import SkillRegistry
-from a2c_smcp.computer.skills.staging import _build_marketplace_ref, _partition_roots, stage_mcp_skills, stage_user_skills
+from a2c_smcp.computer.skills.staging import (
+    _build_marketplace_ref,
+    _partition_roots,
+    stage_mcp_skills,
+    stage_mcp_skills_ex,
+    stage_user_skills,
+)
 from a2c_smcp.utils.git_url import REDACTED_GIT_SOURCE, redact_git_urls_in_text
 
 
@@ -2250,3 +2261,222 @@ def test_git_env_does_not_duplicate_batch_mode(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
 
     assert staging_mod._git_env({"XDG_CONFIG_HOME": "/tmp/x"})["GIT_SSH_COMMAND"] == "ssh -oBatchMode=yes"
+
+
+# ===========================================================================
+# #317 结构化入口 / per-source 守卫 / 原子物化
+# ===========================================================================
+def _detailed_listing(
+    pairs: list[tuple[str, Resource]],
+    *,
+    authoritative: tuple[str, ...] = (),
+    tokens: dict[str, tuple[object, int]] | None = None,
+) -> SkillResourceEnumeration:
+    sources: dict[str, SkillSourceEnumeration] = {}
+    for bid in authoritative:
+        sources[bid] = SkillSourceEnumeration(SkillEnumerationStatus.OK)
+    for bid, _ in pairs:
+        sources.setdefault(bid, SkillSourceEnumeration(SkillEnumerationStatus.OK))
+    return SkillResourceEnumeration(pairs=list(pairs), sources=sources, tokens=tokens or {}, detailed=True)
+
+
+async def test_stage_ex_guard_rejects_entire_source(tmp_path: Path) -> None:
+    """source_guard 失配 → 整源跳过（不写盘、不注册），记录 skipped_sources。"""
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(), encoding="utf-8")
+    res = _root("skill://h/my-skill", {"source": "mounted", "mount_dir": str(mount)})
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    home.mkdir()
+    listing = _detailed_listing([("srv", res)], authoritative=("srv",))
+
+    result = await stage_mcp_skills_ex(FakeManager([]), reg, home, listing=listing, source_guard=lambda bid: False)
+
+    assert result.registered == []
+    assert result.skipped_sources == {"srv"}
+    assert len(reg) == 0
+    assert not (home / "mcp" / "srv").exists()
+
+
+async def test_stage_ex_guard_flip_before_register_discards_new_package(tmp_path: Path) -> None:
+    """物化后、注册前 guard 失配（stop/restart 竞态）→ 不注册、旧包与旧注册原样保留。"""
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(), encoding="utf-8")
+    res = _root("skill://h/my-skill", {"source": "mounted", "mount_dir": str(mount)})
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    home.mkdir()
+    listing = _detailed_listing([("srv", res)], authoritative=("srv",))
+    manager = FakeManager([])
+
+    first = await stage_mcp_skills_ex(manager, reg, home, listing=listing)
+    assert first.registered == ["mcp:srv:my-skill"]
+    pkg = home / "mcp" / "srv" / "my-skill"
+    assert (pkg / "SKILL.md").is_file()
+
+    calls = {"n": 0}
+
+    def flip(bid: str) -> bool:
+        calls["n"] += 1
+        return calls["n"] == 1  # 物化前 True（进源），注册前 False（换代）
+
+    second = await stage_mcp_skills_ex(manager, reg, home, listing=listing, source_guard=flip)
+
+    assert second.registered == []
+    assert str(res.uri) in second.failed_uris
+    assert (pkg / "SKILL.md").is_file(), "旧包必须原样保留（原子物化）"
+    assert reg.resolve("mcp:srv:my-skill") is not None, "旧注册保留（调用方按 failed_uris 不孤儿）"
+
+
+async def test_stage_ex_materialize_failure_preserves_old_package_and_reports_uri(tmp_path: Path) -> None:
+    """单技能物化失败：旧包不被删除，failed_uris 供调用方保留既有 active ref。"""
+    import shutil
+
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(), encoding="utf-8")
+    res = _root("skill://h/my-skill", {"source": "mounted", "mount_dir": str(mount)})
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    home.mkdir()
+    listing = _detailed_listing([("srv", res)], authoritative=("srv",))
+    manager = FakeManager([])
+
+    await stage_mcp_skills_ex(manager, reg, home, listing=listing)
+    pkg = home / "mcp" / "srv" / "my-skill"
+    assert (pkg / "SKILL.md").is_file()
+
+    shutil.rmtree(mount)  # 源瞬时消失 → 重新物化失败
+    out = await stage_mcp_skills_ex(manager, reg, home, listing=listing)
+
+    assert out.registered == []
+    assert str(res.uri) in out.failed_uris
+    assert (pkg / "SKILL.md").is_file(), "失败不得破坏已物化的旧包"
+    assert reg.resolve("mcp:srv:my-skill") is not None
+
+
+async def test_stage_ex_cleans_abandoned_staging_dirs(tmp_path: Path) -> None:
+    """崩溃遗留的 ``.staging-*`` 目录在下一次该 source 刷新时被清理。"""
+    home = tmp_path / "home"
+    bid_dir = home / "mcp" / "srv"
+    bid_dir.mkdir(parents=True)
+    stale = bid_dir / f".staging-{'b' * 32}-stale"
+    stale.mkdir()
+    (stale / "junk.txt").write_text("x", encoding="utf-8")
+
+    mount = tmp_path / "mount-fresh"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(name="fresh-skill"), encoding="utf-8")
+    fresh = _root("skill://h/fresh", {"source": "mounted", "mount_dir": str(mount)})
+    listing = _detailed_listing([("srv", fresh)], authoritative=("srv",))
+
+    out = await stage_mcp_skills_ex(FakeManager([]), SkillRegistry(), home, listing=listing)
+
+    assert out.registered == ["mcp:srv:fresh-skill"]
+    assert not stale.exists(), "遗留 .staging-* 必须被清理"
+
+
+async def test_stage_ex_mid_materialize_failure_preserves_old_package_bytes(tmp_path: Path) -> None:
+    """物化中途失败（resources 第二子资源读取失败）→ 临时目录丢弃，已安装目录**字节不变**、旧 ref 可读。"""
+    root_uri = "skill://h/my-skill"
+    md_uri = "skill://h/my-skill/SKILL.md"
+    bin_uri = "skill://h/my-skill/assets/logo.bin"
+    root = _root(root_uri, {"source": "resources"})
+    sub_md = Resource(uri=md_uri, name="SKILL.md")
+    sub_bin = Resource(uri=bin_uri, name="logo.bin")
+    reads = {
+        md_uri: ReadResourceResult(contents=[TextResourceContents(uri=md_uri, text=_skill_md())]),
+        bin_uri: ReadResourceResult(contents=[BlobResourceContents(uri=bin_uri, blob=base64.b64encode(b"\x00\x01\x02").decode())]),
+    }
+    pairs = [("srv", root), ("srv", sub_md), ("srv", sub_bin)]
+    listing = _detailed_listing(pairs, authoritative=("srv",))
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+
+    first = await stage_mcp_skills_ex(FakeManager(pairs, reads), reg, home, listing=listing)
+    assert first.registered == ["mcp:srv:my-skill"]
+    pkg = home / "mcp" / "srv" / "my-skill"
+    before_md = (pkg / "SKILL.md").read_bytes()
+    before_bin = (pkg / "assets" / "logo.bin").read_bytes()
+
+    class _FlakyReads(FakeManager):
+        async def read_resource(self, server: str, uri: str) -> ReadResourceResult:
+            if str(uri) == bin_uri:
+                raise RuntimeError("mid-materialize failure on second subresource")
+            return await super().read_resource(server, uri)
+
+    changed_reads = {
+        md_uri: ReadResourceResult(
+            contents=[TextResourceContents(uri=md_uri, text=_skill_md(description="CHANGED CONTENT"))]
+        ),
+        bin_uri: reads[bin_uri],
+    }
+    out = await stage_mcp_skills_ex(_FlakyReads(pairs, changed_reads), reg, home, listing=listing)
+
+    assert out.registered == []
+    assert root_uri in out.failed_uris
+    assert (pkg / "SKILL.md").read_bytes() == before_md, "失败不得以半写内容覆盖旧包"
+    assert (pkg / "assets" / "logo.bin").read_bytes() == before_bin
+    assert reg.resolve("mcp:srv:my-skill") is not None, "旧 ref 仍可读，无悬空 active"
+
+
+async def test_stage_ex_materialize_read_timeout_preserves_old_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单子资源读取挂死 → 有界超时、只删临时目录、旧包字节不变（不永久占住刷新锁）。"""
+    import asyncio
+
+    monkeypatch.setattr(staging_mod, "_MATERIALIZE_READ_TIMEOUT", 0.05)
+    root_uri = "skill://h/hang"
+    md_uri = "skill://h/hang/SKILL.md"
+    root = _root(root_uri, {"source": "resources"})
+    sub_md = Resource(uri=md_uri, name="SKILL.md")
+    listing = _detailed_listing([("srv", root), ("srv", sub_md)], authoritative=("srv",))
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    reads = {md_uri: ReadResourceResult(contents=[TextResourceContents(uri=md_uri, text=_skill_md(name="hang"))])}
+    first = await stage_mcp_skills_ex(FakeManager([("srv", root), ("srv", sub_md)], reads), reg, home, listing=listing)
+    assert first.registered == ["mcp:srv:hang"]
+    pkg = home / "mcp" / "srv" / "hang"
+    before = (pkg / "SKILL.md").read_bytes()
+
+    class _HangingReads(FakeManager):
+        async def read_resource(self, server: str, uri: str) -> ReadResourceResult:
+            await asyncio.Event().wait()  # type: ignore[misc]
+
+    out = await asyncio.wait_for(
+        stage_mcp_skills_ex(
+            _HangingReads([("srv", root), ("srv", sub_md)], {}), reg, home, listing=listing
+        ),
+        timeout=5,
+    )
+
+    assert out.registered == []
+    assert root_uri in out.failed_uris
+    assert (pkg / "SKILL.md").read_bytes() == before, "读取超时不得破坏旧包"
+    assert reg.resolve("mcp:srv:hang") is not None
+
+
+async def test_stage_ex_recovers_crashed_swap_backup(tmp_path: Path) -> None:
+    """两段 rename 崩溃残留（final 缺失、旧包在 .old-*）→ 下次刷新自愈回 final。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    bid_dir = home / "mcp" / "srv"
+    backup = bid_dir / f".old-{'a' * 32}-my-skill"
+    backup.mkdir(parents=True)
+    (backup / "SKILL.md").write_text(_skill_md(name="my-skill"), encoding="utf-8")
+    assert not (bid_dir / "my-skill").exists()
+
+    mount = tmp_path / "mount-fresh"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(name="fresh-skill"), encoding="utf-8")
+    fresh = _root("skill://h/fresh", {"source": "mounted", "mount_dir": str(mount)})
+    listing = _detailed_listing([("srv", fresh)], authoritative=("srv",))
+
+    out = await stage_mcp_skills_ex(FakeManager([]), SkillRegistry(), home, listing=listing)
+
+    assert out.registered == ["mcp:srv:fresh-skill"]
+    assert (bid_dir / "my-skill" / "SKILL.md").is_file(), "崩溃残留必须自愈回 final"
+    assert not backup.exists()
