@@ -105,10 +105,14 @@ class MyAuthProvider(AgentAuthProvider):
         return self._agent_id
 
     def get_connection_auth(self) -> dict | None:
-        return {"token": "my_custom_token"}
+        # 返回**当前可用**的凭据（带 TTL 的签发器在这里取新值）。
+        # #112 起连接面鉴权只走 Socket.IO CONNECT 的 auth dict（字段名默认 ``token``），
+        # **不要**再往 HTTP headers 放 ``Authorization``。
+        return {"token": self._signer.current_token()}
 
     def get_connection_headers(self) -> dict[str, str]:
-        return {"Authorization": "Bearer my_token"}
+        # 仅**路由**类 header（与鉴权无关）。需要租户/链路标记时放这里。
+        return {"X-Tenant-Id": "t1"}
 
     def get_agent_config(self) -> AgentConfig:
         return AgentConfig(
@@ -116,6 +120,25 @@ class MyAuthProvider(AgentAuthProvider):
             office_id=self._office_id
         )
 ```
+
+**provider 契约（#316）**：`get_connection_auth` / `get_connection_headers` 由 SDK 以 **bound method**
+交给 python-socketio，在**每次连接尝试时**求值，因此必须返回**当前**凭据（token 过期后能拿到新值）：
+
+| 方法 | 求值时机 |
+|------|----------|
+| `get_connection_headers` | 每次 `connect()` 调用起点 |
+| `get_connection_auth` | 每次**成功建立 Engine.IO 连接**时（namespace CONNECT 之前）；未建链的尝试不调用 |
+
+实现要求：
+
+- **必须自带缓存 / 刷新/ 超时**：该方法会在自动重连循环里被反复调用（间隔由 `reconnection_delay` 控制）；
+  不要在调用内做无界阻塞（如同步网络取 token 无超时），也不要每次全新签发造成抖动。
+- **异常原生透传**：provider 抛出的异常会从连接路径透出（SDK 不包装、不吞、不重试成死循环）；
+  消息中**不得内嵌 token / secret**（可能进日志）。
+- **不得回调 client**：provider 不得调用同一个 `SMCPAgentClient` / `AsyncSMCPAgentClient` 的任何连接/事件方法
+  （会与 socketio 连接循环重入）。
+- **显式覆盖**：调用 `connect_to_server(url, auth=..., headers=...)` 时，显式参数**优先**于 provider；
+  此时 provider 对应方法**不会被调用**（`auth=None` 表示本次连接不带 auth dict）。
 
 ## 事件处理
 

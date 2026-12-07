@@ -1087,6 +1087,23 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   账本键、多 scope 前缀、方向覆写、输入选择器与候选列对齐，并配正负对照；
   `scripts/mutation_cli_markup.py` 变异矩阵 **24/24 KILLED**。
 
+### Fixed（#316 Agent 自动重连使用过期认证凭据）
+
+- **Agent 自动重连凭据刷新（#316，镜像 rust 另案）**：`SMCPAgentClient` / `AsyncSMCPAgentClient` 的
+  `connect_to_server` 此前在连接前**一次性求值** `get_connection_auth()` / `get_connection_headers()` 并把
+  静态 dict 传给 python-socketio；自动重连复用 `connection_auth`，token TTL 到期后重连持续 `auth_failed`
+  → namespace 未连上 → 工具调用抛 `BadNamespaceError`。现改为传 provider **bound method**（callable），由
+  socketio 在**每次连接尝试时**求值：`headers` 每 `connect()` 起点、`auth` 每次成功建立 Engine.IO 连接
+  （namespace CONNECT 之前；未建链不调用）。`**kwargs` 仍在末尾——调用方显式 `auth=` / `headers=` 覆盖优先，
+  且此时 provider 对应方法不再被调用（行为变化）。
+- **provider 契约文档化**（`docs/guides/agent-guide.md`）：自定义 provider 示例改为 `get_connection_auth`
+  返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，删除陈旧 `Authorization` 示例）；补
+  「需缓存/自带超时、异常不内嵌 secret、不得回调 client；显式覆盖优先」契约与求值时机表。
+- **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
+  强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
+  补「瞬时 provider 失败一次后有界重试用 B 自愈」与「首次连接 provider 抛错」的**版本无关终态**用例；
+  单测钉 bound method 形态、provider 轮换取值、显式覆盖（provider 不再被急切调用）、`auth=None`、
+  provider 异常原生透传。依赖不升级（异常可见性版本差异另案 #318）。
 ## [0.4.0] - 2026-08-25
 
 > **A2C-SMCP 协议 v0.4.0 GA 实现**。SDK 包版本 `0.4.0`，`PROTOCOL_VERSION` 同步为 `0.4.0`。

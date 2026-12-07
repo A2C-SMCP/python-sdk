@@ -1,0 +1,146 @@
+# -*- coding: utf-8 -*-
+"""
+#316：``connect_to_server`` 向 socketio 传 **provider bound method**（而非一次性求值的静态 dict）。
+
+契约（架构师派单 + 预检订正）：
+- ``auth`` / ``headers`` 都是 callable，由 python-socketio 在**每次建链 / connect 尝试时**求值；
+- ``**kwargs`` 末尾保持覆盖优先：调用方显式传 ``auth=`` / ``headers=`` 时**不**走 provider
+  （``connect_to_server`` 不再急切调用 provider —— 行为变化，由本文件钉住）；
+- ``auth=None`` 原样传给 socketio；
+- provider 异常在连接期**原生透传**（不包装、不吞）；断言不依赖具体版本的上游文案。
+
+真实重连闭环（强校验 token 的服务端）见
+``tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py``；本文件只钉参数形态。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from a2c_smcp.agent.auth import DefaultAgentAuthProvider
+from a2c_smcp.agent.client import AsyncSMCPAgentClient
+from a2c_smcp.agent.sync_client import SMCPAgentClient
+
+_URL = "http://localhost:1"
+
+
+class _CountingAuth(DefaultAgentAuthProvider):
+    """可轮换 token 且分别统计 auth / headers 调用次数的 provider。"""
+
+    def __init__(self) -> None:
+        super().__init__(agent_id="agent-1", office_id="office-1")
+        self.token = "token-A"
+        self.route = "r1"
+        self.auth_calls = 0
+        self.header_calls = 0
+
+    def get_connection_auth(self) -> dict[str, Any] | None:
+        self.auth_calls += 1
+        return {"token": self.token}
+
+    def get_connection_headers(self) -> dict[str, str]:
+        self.header_calls += 1
+        return {"X-Route": self.route}
+
+
+def _capture_sync(monkeypatch: pytest.MonkeyPatch, agent: SMCPAgentClient) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    def _fake_connect(url: str, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        captured["_url"] = url
+
+    monkeypatch.setattr(agent, "connect", _fake_connect)
+    return captured
+
+
+def _capture_async(monkeypatch: pytest.MonkeyPatch, agent: AsyncSMCPAgentClient) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    async def _fake_connect(url: str, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        captured["_url"] = url
+
+    monkeypatch.setattr(agent, "connect", _fake_connect)
+    return captured
+
+
+def test_sync_connect_passes_callables_refreshing_current_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _CountingAuth()
+    agent = SMCPAgentClient(auth_provider=provider)
+    captured = _capture_sync(monkeypatch, agent)
+
+    agent.connect_to_server(_URL)
+
+    assert callable(captured["auth"]) and callable(captured["headers"])
+    assert captured["auth"]() == {"token": "token-A"}
+    assert captured["headers"]() == {"X-Route": "r1"}
+
+    # provider 轮换后，同一对 callable 返回**当前**值（socketio 每次尝试都会重新调用）
+    provider.token = "token-B"
+    provider.route = "r2"
+    assert captured["auth"]() == {"token": "token-B"}
+    assert captured["headers"]() == {"X-Route": "r2"}
+
+
+@pytest.mark.asyncio
+async def test_async_connect_passes_callables_refreshing_current_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _CountingAuth()
+    agent = AsyncSMCPAgentClient(auth_provider=provider)
+    captured = _capture_async(monkeypatch, agent)
+
+    await agent.connect_to_server(_URL)
+
+    assert callable(captured["auth"]) and callable(captured["headers"])
+    assert captured["auth"]() == {"token": "token-A"}
+
+    provider.token = "token-B"
+    assert captured["auth"]() == {"token": "token-B"}
+
+
+def test_sync_explicit_kwargs_override_and_skip_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式 ``auth=`` / ``headers=`` 覆盖 bound method，且 ``connect_to_server`` 不再急切调用 provider。"""
+    provider = _CountingAuth()
+    agent = SMCPAgentClient(auth_provider=provider)
+    captured = _capture_sync(monkeypatch, agent)
+
+    explicit_auth = {"token": "manual"}
+    explicit_headers = {"X-Route": "manual"}
+    agent.connect_to_server(_URL, auth=explicit_auth, headers=explicit_headers)
+
+    assert captured["auth"] is explicit_auth
+    assert captured["headers"] is explicit_headers
+    assert provider.auth_calls == 0, "显式覆盖时 connect_to_server 不得急切求值 provider（#316 行为变化）"
+    assert provider.header_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_async_explicit_auth_none_is_passed_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _CountingAuth()
+    agent = AsyncSMCPAgentClient(auth_provider=provider)
+    captured = _capture_async(monkeypatch, agent)
+
+    await agent.connect_to_server(_URL, auth=None)
+
+    assert captured["auth"] is None
+
+
+def test_sync_provider_exception_propagates_natively(monkeypatch: pytest.MonkeyPatch) -> None:
+    """provider 异常在**连接期**原生透传（不包装）：断言自定义类型与消息，不依赖上游版本。"""
+
+    class _Boom(RuntimeError):
+        pass
+
+    class _BoomAuth(_CountingAuth):
+        def get_connection_auth(self) -> dict[str, Any] | None:
+            raise _Boom("signer unavailable")
+
+    provider = _BoomAuth()
+    agent = SMCPAgentClient(auth_provider=provider)
+    captured = _capture_sync(monkeypatch, agent)
+
+    agent.connect_to_server(_URL)
+    with pytest.raises(_Boom, match="signer unavailable"):
+        captured["auth"]()

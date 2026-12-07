@@ -246,20 +246,24 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
             self._namespace = namespace
             self.register_event_handlers()
 
-        # 获取认证信息
-        # Get authentication info
-        auth_data = self.auth_provider.get_connection_auth()
-        headers = self.auth_provider.get_connection_headers()
-
         # 协议 MUST：自动从 PROTOCOL_VERSION 常量拼接 a2c_version（保留调用方既有 query）
         # Protocol MUST: auto-append a2c_version from the PROTOCOL_VERSION constant (preserving caller query)
         handshake_url = build_handshake_url(url, PROTOCOL_VERSION)
 
         # 合并连接参数；transports 默认 polling 优先以保 4008 HTTP body 可读（调用方可覆盖）
         # Merge connect params; default transports polling-first so the 4008 HTTP body is readable (caller may override)
+        #
+        # #316：``auth`` / ``headers`` 传 **provider bound method**（callable），由 python-socketio 在
+        # **每次建链 / connect 尝试时**求值——旧行为在此一次性求值静态 dict，自动重连会原样复用
+        # 过期凭据（token TTL 到期后持续 ``auth_failed`` → namespace 未连上 → ``BadNamespaceError``）。
+        # 求值时机（协议/SDK 契约）：``headers`` 每次 ``connect()`` 起点；``auth`` 每次成功建立
+        # Engine.IO 连接（namespace CONNECT 之前）；未建链的尝试不调用 provider。
+        # provider 异常在连接期原生透传（不在此急切调用）。``**kwargs`` 保持末尾：调用方显式传
+        # ``auth=`` / ``headers=`` 时**覆盖** bound method（此时 provider 不再被调用——行为变化，见文档）。
+        # #316: pass the provider bound methods so socketio re-evaluates them on every attempt.
         connect_kwargs = {
-            "auth": auth_data,
-            "headers": headers,
+            "auth": self.auth_provider.get_connection_auth,
+            "headers": self.auth_provider.get_connection_headers,
             "namespaces": [self._namespace],
             "transports": DEFAULT_HANDSHAKE_TRANSPORTS,
             **kwargs,
