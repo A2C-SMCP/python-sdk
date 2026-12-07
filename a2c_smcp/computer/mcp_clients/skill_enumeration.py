@@ -1,0 +1,86 @@
+# -*- coding: utf-8 -*-
+# filename: skill_enumeration.py
+# @Time    : 2026/12/07
+# @Author  : JQQ
+# @Email   : jqq1716@gmail.com
+# @Software: PyCharm
+"""
+MCP 源 ``skill://`` 枚举结果（#317 / mirror rust-sdk#308）。
+
+为什么是独立 leaf 模块 / Why a standalone leaf module:
+    manager 与 skills.staging 都需要这组类型，但 ``a2c_smcp.computer.skills`` 包 ``__init__`` 会拉入
+    watcher（watchdog）等重依赖，manager 不应为此增负；本模块只依赖 ``mcp.types`` 与标准库。
+
+语义 / Semantics:
+    - ``OK``：完整枚举（含 0 条 = **权威空集**）。
+    - ``UNSUPPORTED_CAPABILITY``：Server 未声明 ``resources`` 能力 → 权威空集。
+    - ``CLIENT_UNAVAILABLE``：client 未激活 / 会话不可用 → **保留**既有活跃集合。
+    - ``ENUMERATION_ERROR``：枚举异常 / 翻页上限 / 超时 → **保留**既有活跃集合。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from mcp.types import Resource
+
+
+class SkillEnumerationStatus(StrEnum):
+    """单个来源的枚举状态 / Per-source enumeration status."""
+
+    OK = "ok"
+    UNSUPPORTED_CAPABILITY = "unsupported_capability"
+    CLIENT_UNAVAILABLE = "client_unavailable"
+    ENUMERATION_ERROR = "enumeration_error"
+
+
+@dataclass(frozen=True)
+class SkillSourceEnumeration:
+    """单个来源的枚举结论 / Enumeration outcome for one source."""
+
+    status: SkillEnumerationStatus
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class SkillResourceEnumeration:
+    """一轮 MCP 源 SKILL 枚举的完整结果 / Full result of one mcp-source enumeration round.
+
+    Attributes:
+        pairs: ``(bundle_id, Resource)`` 列表（已按 ``skill://`` 过滤，完整消费 cursor）。
+        sources: 每个被尝试来源的状态；**包括** 0 资源的 ``OK`` 来源。
+        tokens: 每个来源枚举时的 ``(client 对象, active_client_generation)``；仅记录可用 client。
+        detailed: ``False`` = 旧式 duck-typed manager 的回退结果（无 per-source 语义，走传统全量对账）。
+    """
+
+    pairs: list[tuple[str, Resource]]
+    sources: dict[str, SkillSourceEnumeration]
+    tokens: dict[str, tuple[Any, int]]
+    detailed: bool = True
+
+    @property
+    def authoritative(self) -> set[str]:
+        """本轮枚举结果可作为「权威集合」的来源 / Sources whose enumeration is authoritative."""
+        return {
+            bid
+            for bid, source in self.sources.items()
+            if source.status in (SkillEnumerationStatus.OK, SkillEnumerationStatus.UNSUPPORTED_CAPABILITY)
+        }
+
+    @classmethod
+    async def from_manager(cls, manager: Any, bundle_id: str | None = None) -> SkillResourceEnumeration:
+        """从 manager 获取枚举结果；旧式 manager 回退到 ``list_skill_resources``。
+
+        Fallback keeps external duck-typed managers (and their legacy full-reconcile semantics) working:
+        ``detailed=False`` tells the caller not to apply per-source authoritative rules.
+        """
+        if hasattr(manager, "enumerate_skill_resources"):
+            result: SkillResourceEnumeration = await manager.enumerate_skill_resources(bundle_id)
+            return result
+        pairs = await manager.list_skill_resources(bundle_id)
+        sources: dict[str, SkillSourceEnumeration] = {}
+        for bid, _ in pairs:
+            sources.setdefault(bid, SkillSourceEnumeration(SkillEnumerationStatus.OK))
+        return cls(pairs=list(pairs), sources=sources, tokens={}, detailed=False)

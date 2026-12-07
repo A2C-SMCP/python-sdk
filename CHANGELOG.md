@@ -883,6 +883,28 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 - 引用语义不变：`installedPlugins` ∪ `enabledPlugins` 键、`@<name>` 后缀匹配、true/false 均算、层并集去重；
   不新增错误码。
 
+### Fixed（#317 MCP 源 SKILL 生命周期发现，mirror rust-sdk#308）
+
+- **MCP 源 `skill://` 不再只在 boot / `list_changed` 发现**：`start`/`restart`/首次连接提交即触发
+  scoped 物化（provider 无需发 `list_changed`）；`client:get_skills` 首次调用对未覆盖来源做**有界**
+  惰性发现（15s，超时/失败返回当前 registry，不把 wire 请求打成硬错误）。
+- **孤儿语义**：`stop`/`remove`/keepalive 死亡（client 收敛 `error`）按**精确**
+  `source == "mcp:<bundle_id>"` 标孤儿（不删条目，`get_skills` 排除）；重连/restart 自动恢复。
+  并发替代 client 仍健康时不误标。
+- **枚举失败保留**：per-source 枚举区分 `OK` / `UNSUPPORTED_CAPABILITY`（权威空集）/
+  `CLIENT_UNAVAILABLE` / `ENUMERATION_ERROR`（含超时与翻页上限，丢弃 partial pairs）；失败来源**保留**
+  既有活跃集合，不再被当成权威空集批量误标孤儿。单技能物化失败同样保留旧 ref。
+- **并发/代际**：刷新单飞 + per-source `(client, generation)` 守卫；失配丢弃 staging 结果，stop/restart
+  后不复活旧来源；registry 修订号只在真实变化时发 `server:update_skills`。
+- **前置修复**：`astart` 对在册但不可用的 client 不再假成功早退（出册后重新 spawn）；
+  per-bundle stop epoch 拒绝 stop 后 detached OAuth 的 late commit；mcp 源物化改为**临时目录 + 原子
+  换入**，失败不破坏既有包（验收「不出现损坏文件」）。
+- **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁不做（单写者假设；
+  registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果
+  （`SkillRefreshResult`）留待后续（B）。
+- **已知上游限制**：Python `mcp` stdio reader 在 EOF 时正常返回、不会取消 host task，故真实子进程
+  被杀后 keep-alive 不会被动收敛；测试以真实状态机迁移 `aerror()` 覆盖孤儿链路。
+
 ### Fixed（#304 item 3 settings 路径判据收尾）
 
 - **`readRoots` 改为单一判据（配置期 == 运行期）**：`_validate_read_roots` 去掉前置的「POSIX `/` 或

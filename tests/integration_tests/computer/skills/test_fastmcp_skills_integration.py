@@ -20,6 +20,9 @@ Integration test for AS-40: registrability of a FastMCP-style Skills Provider ov
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -116,3 +119,105 @@ async def test_mf03_covered_child_with_source_meta_not_double_materialized(tmp_p
         assert (pkg / "SKILL.md").is_file()
         assert (pkg / "reference.md").is_file()
         assert (pkg / "notes" / "extra.md").is_file()
+
+
+# ===========================================================================
+# #317 生命周期触发（A）：boot 后 start / stop / restart / keepalive 死亡
+# ===========================================================================
+@asynccontextmanager
+async def _lifecycle_computer(tmp_path: Path) -> AsyncIterator[tuple[Computer, MCPServerManager]]:
+    """Computer + 已 attach 的 manager（**连接前**装好生命周期回调）。"""
+    assert _FIXTURE.exists(), f"fixture missing: {_FIXTURE}"
+    params = StdioServerParameters(command=sys.executable, args=[str(_FIXTURE)])
+    cfg = StdioServerConfig(name=_SERVER_NAME, server_parameters=params)
+    manager = MCPServerManager(auto_connect=False, auto_reconnect=False)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    comp = Computer(
+        name="comp-fastmcp-lifecycle",
+        skill_home=home,
+        auto_connect=False,
+        auto_reconnect=False,
+    )
+    comp._skill_home = home
+    comp.attach_mcp_manager(manager)
+    await manager.ainitialize([cfg])
+    try:
+        yield comp, manager
+    finally:
+        await manager.astop_all()
+
+
+async def _settle_skill_refresh(comp: Computer) -> None:
+    while True:
+        task = comp._skill_refresh_task
+        if task is None or task.done():
+            return
+        await task
+
+
+@pytest.mark.anyio
+async def test_mf04_boot_then_start_discovers_without_list_changed(tmp_path: Path) -> None:
+    """本单主判据：boot 时不启动（无活跃 client），显式 start 即可发现——provider 不发 list_changed。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        assert comp.get_skills() == [], "boot 时未连接 → 不应有技能"
+
+        outcomes = await manager.astart_clients_batch([_SERVER_NAME])
+        assert outcomes[0].error is None
+        await _settle_skill_refresh(comp)
+
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL]
+
+
+@pytest.mark.anyio
+async def test_mf05_stop_orphans_restart_recovers_remove_orphans(tmp_path: Path) -> None:
+    """stop → 孤儿（get_skills 排除、条目保留）；restart → 恢复；remove → 再次孤儿。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        await manager.astart_all()
+        await _settle_skill_refresh(comp)
+        assert comp.skill_registry.resolve(_EXPECTED_SKILL) is not None
+
+        await manager.astop_client(_SERVER_NAME)
+        assert comp.get_skills() == []
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL), "断开必须标孤儿而非删除"
+
+        await manager.astart_client(_SERVER_NAME)
+        await _settle_skill_refresh(comp)
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL], "重连且仍声明 → 恢复"
+
+        await manager.aremove_server(_SERVER_NAME)
+        assert comp.get_skills() == []
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL)
+
+
+@pytest.mark.anyio
+async def test_mf06_keepalive_death_orphans_then_start_recovers(tmp_path: Path) -> None:
+    """kill 子进程 → 状态收敛 error → 孤儿；宿主再次 start（start-on-dead）→ 真正重连并恢复。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        await manager.astart_all()
+        await _settle_skill_refresh(comp)
+        assert comp.skill_registry.resolve(_EXPECTED_SKILL) is not None
+
+        client = manager._active_clients[_SERVER_NAME]
+        pids = set(getattr(client, "_child_pids", set()))
+        assert pids, "stdio 子进程 PID 应已被跟踪"
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+
+        # 上游 mcp stdio reader 在 EOF 时**正常返回**、不会取消 host task（本机实测 macOS；anyio
+        # task group 不因单任务正常结束而 cancel 其余），故 keep-alive 不会被动收敛。这里显式触发
+        # 与收敛任务相同的状态机迁移（connected → error），再断言孤儿链路。
+        await client.aerror()
+        for _ in range(200):
+            if getattr(client, "state", None) == "error":
+                break
+            await asyncio.sleep(0.05)
+        assert client.state == "error", "状态机应已收敛到 error"
+
+        assert comp.get_skills() == [], "keepalive 死亡 → 该 source 技能孤儿（get_skills 排除）"
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL)
+
+        # start-on-dead：旧实现会假成功早退；#317 修复后必须真重连并重新发现
+        await manager.astart_client(_SERVER_NAME)
+        await _settle_skill_refresh(comp)
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL], "重连后技能恢复"

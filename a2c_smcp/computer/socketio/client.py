@@ -1456,6 +1456,12 @@ class SMCPComputerClient(AsyncClient):
         # Server 通过 session 保证请求来自同一 office；computer 标识仍需匹配（隔离不变量显式 raise）
         if self.computer.name != data["computer"]:
             raise SMCPNamespaceError("计算机标识不匹配")
+        # #317：首装触发之一「首次 client:get_skills」——对尚未覆盖的可用 mcp 源做**有界**惰性发现。
+        # 先校验 computer 再触发（畸形请求不得占用全量 RPC）；方法自身吞超时/异常，wire 不因此硬错。
+        try:
+            await self.computer.aensure_skills_discovered()
+        except Exception as e:  # pragma: no cover — 防御性兜底（方法内部已各自降级）
+            logger.error("client:get_skills 惰性发现失败（返回当前 registry）: %s", e, exc_info=True)
         return GetSkillsRet(skills=self.computer.get_skills(), req_id=data["req_id"])
 
     async def on_get_skill(self, data: GetSkillReq) -> GetSkillRet | ErrorPayload:

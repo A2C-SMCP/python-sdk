@@ -222,6 +222,24 @@ blob_handle = base64url( msgpack({
 - 新增 marketplace/user 源本地探测（启动 reconcile + 显式 refresh 入口；机制 SDK 自决，与 `window://` 探测同构）。**`user` 源探测含全部登记工作目录的 `<workdir>/.tfrobot/skills/` watcher**（能力发现层、全局并集、不随 active workdir 切换；见 §2.1 注与 CLI-UX §5.0/§5.1）。
 - 委托方法 `get_skills` / `get_skill` / `get_blob`（仿 `get_resources` 委托 `manager`，但委托 `SkillRegistry`/`staging`/`sandbox`）。
 
+**mcp 源生命周期发现（#317 / rust-sdk#308，v0.5.2）**：
+
+- **触发集**：首次连接（commit 成功）、显式 `start`/`restart`、断开后宿主再次 `start`/`restart`，
+  以及首次 `client:get_skills`。`manager` 在 client **提交活跃之后**发同步 `started`；`stop`/`remove`
+  与 keepalive 收敛 `error` 发 `stopped`/`unavailable`。Python 无 MCP 传输层自动重连，不在此实现。
+- **刷新单飞**：Computer 持一把 `asyncio.Lock` + pending（None = 全量），后台一次性 drain-to-idle
+  任务消费；`started`/通知只标脏，**绝不在 MCP 接收循环内 await 枚举**。
+- **对账**：`manager.enumerate_skill_resources` 给出 per-source 结论——`OK`/`UNSUPPORTED_CAPABILITY`
+  为权威（参与 present/absent），`CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页
+  上限）**保留**既有活跃集合。单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为
+  `临时目录 → 原子换入`，失败不删除旧包。
+- **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
+  失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
+  不复用旧 token。
+- **停机**：`shutdown` 置 stopped 并取消刷新任务；停机后回调只标孤儿，不 emit、不再调度。
+- **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁**不做**（单写者
+  假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。
+
 ### 5.2 mcp: 源枚举 `a2c_smcp/computer/mcp_clients/manager.py`
 
 范本：`list_resources`（`manager.py:455-480`，单页 cursor 透传）、`list_windows`（按 scheme 过滤 `window://`，`:519-544`）、`get_windows_details`（`resources/read`，`:546-571`）。

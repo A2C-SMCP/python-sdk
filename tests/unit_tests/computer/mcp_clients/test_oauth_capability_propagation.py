@@ -363,6 +363,7 @@ class TestClearOAuthRaceSafety:
             config: Any,  # noqa: ANN401
             message_handler: Any = None,  # noqa: ANN401
             oauth_coordinator: OAuthCoordinator | None = None,
+            **kwargs: Any,
         ) -> _InstantClient:
             return _InstantClient()
 
@@ -422,7 +423,7 @@ class TestClearOAuthRaceSafety:
 
         monkeypatch.setattr(
             "a2c_smcp.computer.mcp_clients.manager.client_factory",
-            lambda config, message_handler=None, oauth_coordinator=None: _InstantClient(),
+            lambda config, message_handler=None, oauth_coordinator=None, **_kwargs: _InstantClient(),
         )
 
         # 第三方持锁：gated refresh 在 list_tools RPC 上挂起（快照已过、锁仍持有）

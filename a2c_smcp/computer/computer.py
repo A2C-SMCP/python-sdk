@@ -97,6 +97,10 @@ from a2c_smcp.computer.mcp_clients.oauth_types import (
     OAuthFlowOutcome,
     OAuthStatus,
 )
+from a2c_smcp.computer.mcp_clients.skill_enumeration import (
+    SkillEnumerationStatus,
+    SkillResourceEnumeration,
+)
 from a2c_smcp.computer.settings.installer import migrate_legacy_installs
 from a2c_smcp.computer.settings.mcp_config import (
     MCP_CONFIG_FILENAME,
@@ -135,10 +139,10 @@ from a2c_smcp.computer.skills import (
     SkillResourceView,
     ensure_skill_home,
     resolve_skill_view,
-    stage_mcp_skills,
     stage_user_skills,
     user_dropin_root,
 )
+from a2c_smcp.computer.skills.staging import stage_mcp_skills_ex
 from a2c_smcp.computer.types import ToolCallRecord
 from a2c_smcp.smcp import A2CSkillRef, Desktop, SMCPTool
 from a2c_smcp.types import AttributeValue
@@ -155,6 +159,19 @@ logger = get_logger("computer")
 # v0.2.1 SKILL 资源 URI scheme 前缀（与 manager.list_skill_resources 过滤一致）
 # v0.2.1 SKILL resource URI scheme prefix (consistent with manager.list_skill_resources filter)
 _SKILL_URI_PREFIX = "skill://"
+
+# #317：client:get_skills 惰性发现的有界等待。Agent 侧默认 20s（agent/client.py），服务端对
+# 非 tool_call 不显式传 timeout（python-socketio 默认 60s）——15s 留出往返余量。
+_GET_SKILLS_DISCOVERY_TIMEOUT = 15.0
+
+
+@dataclass(frozen=True)
+class _SkillRefreshOutcome:
+    """一轮 mcp 源刷新的内部结果（A 内部；B 会替换为公共结构化结果）。"""
+
+    registered: list[str]
+    changed: bool
+
 
 if TYPE_CHECKING:
     # 仅用于类型检查，避免运行时引入依赖/循环引用
@@ -404,6 +421,17 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_home_override: Path | None = skill_home
         self._skill_home: Path | None = None
         self._skills_cache: set[str] = set()
+
+        # #317：mcp 源生命周期发现 / mcp-source lifecycle discovery
+        # - 单飞锁 + pending（None = 全量）+ 一次性 drain-to-idle 任务；
+        # - discovered token 记 (client, generation)，跨 manager 换代不复用（gen=1 碰撞安全）；
+        # - stopped 闸断停机后的调度与 emit（孤儿标记保留）。
+        self._skill_refresh_lock: asyncio.Lock = asyncio.Lock()
+        self._skill_refresh_pending: set[str] | None = set()
+        self._skill_refresh_inflight: set[str] | None = set()
+        self._skill_refresh_task: asyncio.Task[None] | None = None
+        self._skill_discovered_tokens: dict[str, tuple[object, int]] = {}
+        self._skill_refresh_stopped: bool = False
 
         # v0.2.1 事件触发链（S14，#67，设计 §8）：多源 SKILL 变更 → 去抖器标脏 → 缓存失效 + 单次 emit。
         # user 源 DropIn 文件 watcher 递归监控 <home>/user/（#116 起仅 home 单根；workdir 维度已下沉 MCP 服务）。
@@ -804,6 +832,18 @@ class Computer(BaseComputer[PromptSession]):
         的实际启动经 manager materializer 从 raw 重解析；重解析失败（如 Missing input）发生在 ainitialize
         中途 → 回滚已启动 client 后上抛（#173 retry-safe 保持：无残留 manager/task/transport，补值后同实例重试成功）。
         """
+        # #317：重启同一实例时重置技能刷新状态（上一轮的 stopped/pending/discovered/task 不得泄漏）。
+        self._skill_refresh_stopped = False
+        self._skill_refresh_pending = set()
+        self._skill_refresh_inflight = set()
+        self._skill_discovered_tokens.clear()
+        previous_refresh = self._skill_refresh_task
+        self._skill_refresh_task = None
+        if previous_refresh is not None and not previous_refresh.done():
+            previous_refresh.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await previous_refresh
+
         self.mcp_manager = self._new_manager()
         # #165 Gap A：读取 settings 用于嵌入模式下 embed server 的安全层判定。
         # _resolve_declared_settings 不依赖 _skill_home，在 boot 早期安全调用；容错：读不到则空。
@@ -1249,6 +1289,9 @@ class Computer(BaseComputer[PromptSession]):
         （从 ``get_skills`` 排除，保留以便 source 回归时恢复）。SKILL Home 未就绪 / 无 manager → 空列表。
         Full restage reconciles orphans: mcp-source skills absent this run are marked orphaned.
 
+        #317：方法保持旧签名/调用形状（boot、ResourceListChanged 与既有测试锚点），内部收敛到统一单飞入口
+        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取。
+
         Args:
             bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 孤儿对账。
 
@@ -1257,10 +1300,245 @@ class Computer(BaseComputer[PromptSession]):
         """
         if not self.mcp_manager or self._skill_home is None:
             return []
-        registered = await stage_mcp_skills(self.mcp_manager, self._skill_registry, self._skill_home, bundle_id=bundle_id)
-        if bundle_id is None:
-            self._reconcile_orphans(set(registered), lambda s: s.startswith("mcp:"))
-        return registered
+        scopes = {bundle_id} if bundle_id is not None else None
+        async with self._skill_refresh_lock:
+            previous = self._skill_refresh_inflight
+            self._skill_refresh_inflight = scopes
+            try:
+                outcome = await self._arefresh_mcp_skills_locked(scopes)
+            finally:
+                self._skill_refresh_inflight = previous
+        return outcome.registered
+
+    async def _arefresh_mcp_skills_locked(
+        self,
+        scopes: set[str] | None,
+        *,
+        listing: SkillResourceEnumeration | None = None,
+    ) -> "_SkillRefreshOutcome":
+        """执行一轮 mcp 源发现/对账（调用方须持 ``_skill_refresh_lock``）。
+
+        - 枚举并按 **per-source 权威性**对账：``OK``/``UNSUPPORTED_CAPABILITY`` 才参与 present/absent；
+          ``ENUMERATION_ERROR``/``CLIENT_UNAVAILABLE`` 保留既有活跃集合。
+        - ``source_guard``：物化前与每个注册前复核「同一 client + 同代 generation + 可用」；失配丢弃。
+        - 失败根（``failed_uris``）对应的既有 ref 保留（瞬时物化失败不误孤儿，旧包已被原子保留）。
+        - 成功来源记 discovered token；同 client 死亡（token 匹配）的不可用来源标孤儿（兜底漏回调）。
+        """
+        manager = self.mcp_manager
+        home = self._skill_home
+        if manager is None or home is None:
+            return _SkillRefreshOutcome(registered=[], changed=False)
+        if listing is None:
+            if scopes is not None and len(scopes) == 1:
+                listing = await SkillResourceEnumeration.from_manager(manager, next(iter(scopes)))
+            else:
+                listing = await SkillResourceEnumeration.from_manager(manager)
+        revision_before = self._skill_registry.revision
+
+        def _guard(bid: str) -> bool:
+            token = listing.tokens.get(bid)
+            if token is None:
+                # 旧式回退 / 未知来源（无 token）：保持旧行为，不做代际判断。
+                return True
+            return manager.skill_source_token(bid) == token
+
+        result = await stage_mcp_skills_ex(
+            manager, self._skill_registry, home, listing=listing, source_guard=_guard
+        )
+
+        if not listing.detailed:
+            # 旧式 duck-typed manager：保留传统全量对账（scoped 旧语义 = 不对账）。
+            if scopes is None:
+                self._reconcile_orphans(set(result.registered), lambda s: s.startswith("mcp:"))
+        else:
+            for bid in listing.authoritative:
+                if not _guard(bid):
+                    continue
+                present = set(result.registered_by_source.get(bid, ()))
+                if result.failed_uris:
+                    source_prefix = f"mcp:{bid}"
+                    for ref in self._skill_registry.active_refs():
+                        if (
+                            ref.get("source") == source_prefix
+                            and str(ref.get("uri", "")) in result.failed_uris
+                        ):
+                            present.add(str(ref.get("name", "")))
+
+                def _source_pred(source: str, _bid: str = bid) -> bool:
+                    return source == f"mcp:{_bid}"
+
+                self._reconcile_orphans(present, _source_pred)
+            for bid, source_state in listing.sources.items():
+                token = listing.tokens.get(bid)
+                if (
+                    source_state.status
+                    in (SkillEnumerationStatus.OK, SkillEnumerationStatus.UNSUPPORTED_CAPABILITY)
+                    and token is not None
+                    and _guard(bid)
+                ):
+                    self._skill_discovered_tokens[bid] = token
+                    continue
+                if source_state.status is SkillEnumerationStatus.CLIENT_UNAVAILABLE:
+                    # 同一 client（快照 token 与 discovered 相同）已不可用且没收到状态回调 → 兜底标孤儿。
+                    if token is not None and self._skill_discovered_tokens.get(bid) == token:
+                        self._orphan_mcp_source(bid)
+                self._skill_discovered_tokens.pop(bid, None)
+
+        changed = self._skill_registry.revision != revision_before
+        return _SkillRefreshOutcome(registered=result.registered, changed=changed)
+
+    def _orphan_mcp_source(self, bundle_id: str) -> bool:
+        """按**精确** source 把某 mcp 源的全部活跃 SKILL 标孤儿（不删条目）；返回是否有翻转。"""
+        source = f"mcp:{bundle_id}"
+        changed = False
+        for name in self._skill_registry.active_names_for_source(lambda s: s == source):
+            if self._skill_registry.mark_orphan(name):
+                changed = True
+        return changed
+
+    def _manager_has_usable_client(self, bundle_id: str) -> bool:
+        """manager 是否仍有该来源的可用 client（回调内只读快照；旧式 fake 无此面 → False）。"""
+        manager = self.mcp_manager
+        if manager is None:
+            return False
+        checker = getattr(manager, "has_usable_client", None)
+        return bool(checker(bundle_id)) if callable(checker) else False
+
+    def _on_mcp_client_lifecycle(self, bundle_id: str, event: str) -> None:
+        """manager 生命周期回调（同步、无 await、无锁；异常不外溢，绝不打断状态机）。
+
+        - ``started``：标脏该来源并确保后台单飞任务（连接/start/restart 触发的核心入口）。
+        - ``stopped``/``unavailable``：若无并发替代的可用 client → 按 source 标孤儿 + 通知。
+        """
+        try:
+            if event == "started":
+                self._mark_skill_refresh_dirty(bundle_id)
+                self._ensure_skill_refresh_task()
+                return
+            if event not in ("stopped", "unavailable"):
+                return
+            if self._manager_has_usable_client(bundle_id):
+                # 已提交的新 client 仍健康（stop/restart 的交接窗口 / 被拒旧 client 的退役）→ 不误标。
+                return
+            changed = self._orphan_mcp_source(bundle_id)
+            self._skill_discovered_tokens.pop(bundle_id, None)
+            if changed and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
+        except Exception:  # pragma: no cover — 外部回调防御
+            logger.warning(
+                "SKILL lifecycle handling failed for bundle_id=%r event=%r", bundle_id, event, exc_info=True
+            )
+
+    def _mark_skill_refresh_dirty(self, scopes: str | set[str] | None = None) -> None:
+        """标脏待刷新来源（``None``/全量吞并一切；集合合并）。停机后 no-op。"""
+        if self._skill_refresh_stopped:
+            return
+        if scopes is None or self._skill_refresh_pending is None:
+            self._skill_refresh_pending = None
+            return
+        if isinstance(scopes, str):
+            self._skill_refresh_pending.add(scopes)
+            return
+        self._skill_refresh_pending.update(scopes)
+
+    def _ensure_skill_refresh_task(self) -> None:
+        """确保后台单飞任务在跑（一次性 drain-to-idle；空闲即退出）。"""
+        if self._skill_refresh_stopped or self._skill_home is None or self.mcp_manager is None:
+            return
+        if self._skill_refresh_task is not None and not self._skill_refresh_task.done():
+            return
+        self._skill_refresh_task = asyncio.create_task(self._askill_refresh_loop())
+
+    async def _askill_refresh_loop(self) -> None:
+        """消费 pending 的一次性刷新循环；失败轮按 Y9 语义并回 pending，无新事件则退出（不自旋）。"""
+        while not self._skill_refresh_stopped:
+            pending = self._skill_refresh_pending
+            if pending is None:
+                scopes: set[str] | None = None
+                self._skill_refresh_pending = set()
+            elif pending:
+                scopes = set(pending)
+                self._skill_refresh_pending = set()
+            else:
+                return
+            failed = False
+            outcome: _SkillRefreshOutcome | None = None
+            async with self._skill_refresh_lock:
+                previous = self._skill_refresh_inflight
+                self._skill_refresh_inflight = scopes
+                try:
+                    outcome = await self._arefresh_mcp_skills_locked(scopes)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error("MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s", e, exc_info=True)
+                    failed = True
+                finally:
+                    self._skill_refresh_inflight = previous
+            if outcome is not None and outcome.changed and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
+            new_pending = self._skill_refresh_pending
+            arrived = new_pending is None or bool(new_pending)
+            if failed:
+                if scopes is None:
+                    self._skill_refresh_pending = None
+                elif self._skill_refresh_pending is not None:
+                    self._skill_refresh_pending.update(scopes)
+            if not arrived:
+                return
+
+    async def aensure_skills_discovered(self, timeout: float | None = None) -> None:
+        """惰性发现（``client:get_skills`` 入口）：仅刷新未覆盖的可用 mcp 来源，有界等待、失败不硬。
+
+        已覆盖 → 零开销返回；在途轮次覆盖所需来源 → 直接等待该轮；无 manager/home/停机 → 立即返回。
+        超时/异常只记日志并返回当前 registry（wire 请求永不因此硬错）；``CancelledError`` 原样传播。
+        """
+        if self._skill_refresh_stopped or self.mcp_manager is None or self._skill_home is None:
+            return
+        manager = self.mcp_manager
+        tokens_fn = getattr(manager, "active_skill_source_tokens", None)
+        if not callable(tokens_fn):
+            return
+        try:
+            active: dict[str, tuple[object, int]] = tokens_fn()
+        except Exception:  # pragma: no cover — 防御性兜底
+            return
+        needed = {bid for bid, token in active.items() if self._skill_discovered_tokens.get(bid) != token}
+        inflight = self._skill_refresh_inflight
+        if inflight is None:
+            needed.clear()  # 在途全量轮覆盖一切
+        elif inflight:
+            needed -= inflight
+        if needed:
+            self._mark_skill_refresh_dirty(needed)
+        task = self._skill_refresh_task
+        if task is None or task.done():
+            if not needed:
+                return
+            self._ensure_skill_refresh_task()
+            task = self._skill_refresh_task
+            if task is None:
+                return
+        bound = _GET_SKILLS_DISCOVERY_TIMEOUT if timeout is None else timeout
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=bound)
+        except TimeoutError:
+            logger.warning(
+                "client:get_skills 惰性发现超时（%ss），返回当前 registry / lazy discovery timed out", bound
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("client:get_skills 惰性发现失败 / lazy discovery failed: %s", e, exc_info=True)
+
+    def attach_mcp_manager(self, manager: MCPServerManager) -> None:
+        """装入外部构造的 manager 并安装生命周期回调（集成夹具/宿主注入用）。
+
+        说明 / Note: 多 Computer 共享同一个 manager 不支持（回调 last-wins）；每个 Computer 应持有
+        独立 manager（staging 磁盘隔离另见文档）。
+        """
+        self.mcp_manager = manager
+        manager.set_client_lifecycle_callback(self._on_mcp_client_lifecycle)
 
     def _reconcile_orphans(self, present_names: set[str], source_pred: Callable[[str], bool]) -> None:
         """
@@ -1969,6 +2247,8 @@ class Computer(BaseComputer[PromptSession]):
         ``asyncio.timeout`` 因协程「正常返回」而不抛 ``TimeoutError``，嵌入宿主拿不到超时信号。装饰器在
         收尾处按**计数快照**还原本次调用期间被吞的取消。详见 :mod:`a2c_smcp.utils.cancellation`。
         """
+        # #317：先闸断技能刷新——停机窗口内到达的 lifecycle 回调只标孤儿、不再调度新轮/emit。
+        self._skill_refresh_stopped = True
         if self._skill_watcher is not None:
             self._skill_watcher.stop()
             self._skill_watcher = None
@@ -1981,11 +2261,12 @@ class Computer(BaseComputer[PromptSession]):
         self.mcp_manager = None
         inflight = [
             task
-            for task in (self._tool_refresh_task, self._resource_refresh_task)
+            for task in (self._tool_refresh_task, self._resource_refresh_task, self._skill_refresh_task)
             if task is not None and not task.done()
         ]
         self._tool_refresh_task = None
         self._resource_refresh_task = None
+        self._skill_refresh_task = None
         for task in inflight:
             task.cancel()
         for task in inflight:
@@ -2814,6 +3095,7 @@ class Computer(BaseComputer[PromptSession]):
             oauth_credential_store=self._oauth_credential_store,
             materializer=self._materialize_for_start,
             mcp_start_concurrency=self._mcp_start_concurrency,
+            client_lifecycle_callback=self._on_mcp_client_lifecycle,
         )
 
     async def oauth_status(self, bundle_id: str) -> OAuthStatus:
