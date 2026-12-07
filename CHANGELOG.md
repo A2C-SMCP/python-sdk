@@ -1097,16 +1097,25 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   （namespace CONNECT 之前；未建链不调用）。`**kwargs` 仍在末尾——调用方显式 `auth=` / `headers=` 覆盖优先，
   且此时 provider 对应方法不再被调用（行为变化）。
 - **重连尝试中传输层异常不再杀死重连**（审查 🔴）：provider 在 `connect()` 内求值（如
-  `get_connection_headers`），可能抛 `httpx.ConnectError` / `aiohttp.ClientError` / 裸 `OSError` 等
+  `get_connection_headers`），可能抛 `TimeoutError` / `httpx.ConnectError` / `aiohttp.ClientError` 等
   传输层异常——非内建 `ConnectionError` 子类，上游重连循环只吞 `ConnectionError` / `ValueError` ⇒
   重连线程/任务死亡、永久失联。现 `connect()` 覆写**仅当本次调用来自重连循环且异常属传输族**
-  （`OSError` / `TimeoutError` + `httpx` / `httpcore` / `requests` / `urllib3` / `aiohttp` 模块内异常；
-  `utils/reconnect.py` 共享 allow-list）时规整为 socketio `ConnectionError` 让有界重试继续，WARNING 只记
-  `type(e).__name__`（不带 `exc_info`，消息可能含宿主数据）；首连 / 宿主手工连接、以及非传输族编程错误
-  （`TypeError` 等）一律原样逃出——可见优于无限静默重试。`in_reconnect_loop` 的启动竞态兜底改用上游
+  （`ConnectionError` / `TimeoutError` + `httpx` / `httpcore` / `requests` / `urllib3` / `aiohttp`
+  模块内异常；`utils/reconnect.py` 共享 allow-list）时规整为 socketio `ConnectionError` 让重试继续
+  （次数受 `reconnection_attempts` 控制，缺省 0 = 不限），WARNING 只记 `type(e).__name__`（不带
+  `exc_info`，消息可能含宿主数据）；首连 / 宿主手工连接、裸 `OSError` 的本地错误子类
+  （`FileNotFoundError` / `PermissionError`，重试不会自愈）以及非传输族编程错误（`TypeError` 等）一律原样
+  逃出——可见优于无限静默重试（例外：`RuntimeError` 属既有握手异常族，循环内按 Y10 规整；`ValueError`
+  由上游吞掉后重试）。`in_reconnect_loop` 的启动竞态兜底改用上游
   `socketio.base_client.reconnecting_clients` 列表按对象身份判定（上游在首拍 `connect()` 前 append、
-  结束 remove），消除 sync 侧「负随机延迟 ⇒ 线程在 `_reconnect_task` 赋值前进入 connect」导致的
+  结束/放弃时 remove），消除 sync 侧「负随机延迟 ⇒ 线程在 `_reconnect_task` 赋值前进入 connect」导致的
   **异常分类**竞态（该启动窗口内宿主 `disconnect()` 的中止语义仍是既有边界，见下）。
+- **`reconnecting_clients` 陈旧条目清理**（审查 🔴）：上游 `_handle_reconnect` 在入口 append、循环结束后
+  remove，但**没有 try/finally**——本单刻意放行的非传输族异常逃出循环会跳过 remove。现
+  `forget_finished_reconnect_task` 在清死任务引用**之前**按对象身份清除该 client 的注册表残留（死任务仍
+  占位 ⇒ 上游不会在此期间启动新循环，顺序安全），杜绝后续手工连接被误判为「重连尝试」（4008 不再还原为
+  `ProtocolVersionError`、传输异常被错误规整）。补 sync + async 确定性回归（真实 `_handle_reconnect` +
+  TypeError 逃出）与三条探针（首连传输异常原样冒出 / 4008 仍归 `ProtocolVersionError` / 注册表已清）。
 - **provider 契约文档化**（`docs/guides/agent-guide.md` + `AgentAuthProvider` / `connect_to_server` docstring）：
   自定义 provider 示例改为 `get_connection_auth` 返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，
   删除陈旧 `Authorization` 示例）；补求值时机表、「需缓存/自带超时、异常不内嵌 secret、不得回调 client」

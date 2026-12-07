@@ -68,8 +68,10 @@ class AgentAuthProvider(ABC):
 
         **#316 契约**：每次 ``connect()`` 调用（含自动重连的每次尝试）起点求值；#112 起 headers **不承载**
         连接面鉴权（凭据走 ``get_connection_auth``），这里只放路由类 header。**异常语义**：首连原样冒出；
-        自动重连循环内 SDK 仅把传输族异常（``OSError`` / ``TimeoutError`` + httpx/httpcore/requests/
-        urllib3/aiohttp 模块内异常）规整为 socketio ``ConnectionError`` 以继续有界重试，其余原样逃出。
+        自动重连循环内 SDK 仅把传输族异常（``ConnectionError`` / ``TimeoutError`` + httpx/httpcore/requests/
+        urllib3/aiohttp 模块内异常）规整为 socketio ``ConnectionError`` 以继续重试（次数受
+        ``reconnection_attempts`` 控制）；裸 ``OSError`` 的其它子类（``FileNotFoundError`` 等）与编程错误
+        原样逃出（例外：``RuntimeError`` 属既有握手异常族，循环内按 Y10 规整；``ValueError`` 由上游吞掉后重试）。
         消息不得内嵌 secret。线程/循环语境同 :meth:`get_connection_auth`。
         Evaluated at the start of every ``connect()`` call (including reconnect attempts); routing-only since
         #112 (credentials go in ``get_connection_auth``).

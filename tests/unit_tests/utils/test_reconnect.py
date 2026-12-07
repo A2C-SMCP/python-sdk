@@ -453,16 +453,17 @@ def test_in_reconnect_loop_reconnecting_clients_fallback_before_task_assignment(
                 base_client.reconnecting_clients.remove(c)
 
 
-# ── #316：catch-all 规整的**传输族 allow-list**（架构师审查：编程错误必须可见） ──────────────
+# ── #316：catch-all 规整的**传输族 allow-list**（审查：编程错误 / 本地错误必须可见） ──────────
 def test_is_transient_transport_error_allow_list() -> None:
-    """只放行传输族：``OSError``/``TimeoutError`` + httpx/httpcore/requests/urllib3/aiohttp 模块内异常.
+    """只放行传输族：``ConnectionError``/``TimeoutError`` + httpx/httpcore/requests/urllib3/aiohttp 模块内异常.
 
-    ``TypeError`` / ``AttributeError`` / 任意自定义异常 ⇒ ``False``（不得把编程错误吞成无限重试）。
+    裸 ``OSError`` 的其它子类（``FileNotFoundError`` / ``PermissionError``）与 ``TypeError`` /
+    ``AttributeError`` / 任意自定义异常 ⇒ ``False``（不得把本地错误 / 编程错误吞成无限重试）。
     """
-    assert is_transient_transport_error(OSError("boom")) is True
     assert is_transient_transport_error(TimeoutError("slow")) is True
-    # 内建 ConnectionError / socket.timeout 都是 OSError 子类
+    # 内建 ConnectionError 及其子类（ConnectionResetError 等）；socket.timeout 在 3.10+ 即 TimeoutError
     assert is_transient_transport_error(ConnectionError("reset")) is True
+    assert is_transient_transport_error(ConnectionResetError("reset")) is True
 
     def _fake(name: str, module: str) -> BaseException:
         return type(name, (Exception,), {"__module__": module})()
@@ -471,6 +472,10 @@ def test_is_transient_transport_error_allow_list() -> None:
         assert is_transient_transport_error(_fake("Boom", f"{root}._client")) is True, root
     # 顶层包前缀匹配而非子串包含（"myhttpx" 不在 allow-list）
     assert is_transient_transport_error(_fake("Boom", "myhttpx.client")) is False
+    # 已知边界：裸 OSError 的本地错误子类不放行（重试不会自愈）
+    assert is_transient_transport_error(OSError("boom")) is False
+    assert is_transient_transport_error(FileNotFoundError("token file missing")) is False
+    assert is_transient_transport_error(PermissionError("token file unreadable")) is False
     # 非传输族：编程错误可见
     assert is_transient_transport_error(TypeError("signature drift")) is False
     assert is_transient_transport_error(AttributeError("gone")) is False
@@ -487,15 +492,186 @@ def test_normalize_loop_external_error_only_inside_loop_and_transport_family() -
         client = MagicMock()
         # ① 循环内（当前任务即 _reconnect_task）+ 传输族 ⇒ 规整，且 WARNING 带异常类型名
         client._reconnect_task = asyncio.current_task()
-        err = normalize_loop_external_error(client, OSError("signer down"), logger)
+        err = normalize_loop_external_error(client, TimeoutError("signer down"), logger)
         assert isinstance(err, SioConnError)
-        assert "OSError" in str(err)
+        assert "TimeoutError" in str(err)
 
-        # ② 循环内 + 非传输族（编程错误）⇒ None，让 traceback 逃出（架构师 🔴 关注点）
+        # ② 循环内 + 非传输族（编程错误 / 本地 OSError 子类）⇒ None，让 traceback 逃出（审查 🔴 关注点）
         assert normalize_loop_external_error(client, TypeError("signature drift"), logger) is None
+        assert normalize_loop_external_error(client, FileNotFoundError("token file missing"), logger) is None
 
         # ③ 循环外（首连 / 宿主手工连接）⇒ None，原生透传契约不变（即使异常是传输族）
         client._reconnect_task = None
-        assert normalize_loop_external_error(client, OSError("dial fail"), logger) is None
+        assert normalize_loop_external_error(client, TimeoutError("dial fail"), logger) is None
 
     asyncio.run(_body())
+
+
+# ── #316 审查 🔴：重连循环异常逃出后 `reconnecting_clients` 陈旧条目必须被清理 ──────────────
+def _die_sync_reconnect_loop(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """用**真实上游循环**制造「异常逃出 ⇒ 注册表残留」：connect 抛非传输族 TypeError（SDK 刻意放行）."""
+
+    def _dying_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("programming error escapes the reconnect loop")
+
+    monkeypatch.setattr(Client, "connect", _dying_connect)
+    _prime_connection_args(client)
+    task = threading.Thread(target=client._handle_reconnect, daemon=True)
+    client._reconnect_task = task
+    task.start()
+    task.join(_DEADLINE)
+    assert not task.is_alive(), "夹具失效：重连循环未在期限内死亡"
+
+
+async def _die_async_reconnect_loop(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """async 镜像：真实 ``_handle_reconnect`` 因 TypeError 逃出（上游无 try/finally，remove 被跳过）。"""
+
+    async def _dying_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("programming error escapes the reconnect loop")
+
+    monkeypatch.setattr(AsyncClient, "connect", _dying_connect)
+    _prime_connection_args(client)
+    client._reconnect_task = asyncio.ensure_future(client._handle_reconnect())
+    with pytest.raises(TypeError):
+        await asyncio.wait_for(client._reconnect_task, timeout=_DEADLINE)
+
+
+def _clean_registry(client: Any) -> None:
+    from socketio import base_client
+
+    base_client.reconnecting_clients[:] = [c for c in base_client.reconnecting_clients if c is not client]
+
+
+def test_sync_stale_reconnecting_clients_entry_purged_on_forget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """上游 ``_handle_reconnect`` 无 try/finally：异常逃出后注册表残留必须在下一次 connect 入口清除.
+
+    若只清死任务引用，``_in_reconnecting_clients`` 会把该 client 永久当成「重连中」⇒ 后续手工连接被
+    误判（4008 不再还原为 ``ProtocolVersionError``、传输异常被错误规整）。本用例确定性复现（非概率压力）。
+    """
+    from socketio import base_client
+
+    client = _make_sync_agent()
+    try:
+        _die_sync_reconnect_loop(client, monkeypatch)
+        assert any(c is client for c in base_client.reconnecting_clients), "夹具失效：上游未留下残留条目"
+        assert client._reconnect_task is not None and not client._reconnect_task.is_alive()
+
+        forget_finished_reconnect_task(client)
+
+        assert not any(c is client for c in base_client.reconnecting_clients), "死循环残留必须被清除"
+        assert client._reconnect_task is None
+        assert in_reconnect_loop(client) is False
+    finally:
+        _clean_registry(client)
+
+
+@pytest.mark.asyncio
+async def test_async_stale_reconnecting_clients_entry_purged_on_forget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """async 镜像：真实重连任务因 TypeError 逃出后，``forget_finished_reconnect_task`` 清残留."""
+    from socketio import base_client
+
+    client = _make_async_agent()
+    try:
+        await _die_async_reconnect_loop(client, monkeypatch)
+        assert any(c is client for c in base_client.reconnecting_clients), "夹具失效：上游未留下残留条目"
+        assert client._reconnect_task is not None and client._reconnect_task.done()
+
+        forget_finished_reconnect_task(client)
+
+        assert not any(c is client for c in base_client.reconnecting_clients), "死循环残留必须被清除"
+        assert client._reconnect_task is None
+        assert in_reconnect_loop(client) is False
+    finally:
+        _clean_registry(client)
+
+
+def test_sync_after_stale_entry_manual_connect_transport_error_surfaces_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """残留清除后：手工首连的传输族异常（``TimeoutError``，在 allow-list 内）必须原样冒出.
+
+    该探针在「残留未清」的错修下会转红：``_reconnect_task`` 被清而注册表仍含 client ⇒
+    ``in_reconnect_loop`` 误判为循环内 ⇒ TimeoutError 被规整为 socketio ``ConnectionError``。
+    """
+    from socketio import base_client
+
+    client = _make_sync_agent()
+    try:
+        _die_sync_reconnect_loop(client, monkeypatch)
+        forget_finished_reconnect_task(client)
+
+        def _timeout_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise TimeoutError("manual dial timed out")
+
+        monkeypatch.setattr(Client, "connect", _timeout_connect)
+        with pytest.raises(TimeoutError, match="manual dial timed out"):
+            client.connect_to_server("http://localhost:1")
+    finally:
+        _clean_registry(client)
+
+
+@pytest.mark.asyncio
+async def test_async_after_stale_entry_manual_connect_transport_error_surfaces_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """async 镜像：残留清除后手工首连的 TimeoutError 原样冒出。"""
+    from socketio import base_client
+
+    client = _make_async_agent()
+    try:
+        await _die_async_reconnect_loop(client, monkeypatch)
+        forget_finished_reconnect_task(client)
+
+        async def _timeout_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise TimeoutError("manual dial timed out")
+
+        monkeypatch.setattr(AsyncClient, "connect", _timeout_connect)
+        with pytest.raises(TimeoutError, match="manual dial timed out"):
+            await client.connect_to_server("http://localhost:1")
+    finally:
+        _clean_registry(client)
+
+
+def test_sync_after_stale_entry_4008_maps_to_protocol_version_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """残留清除后：手工首连的 4008 必须仍还原为 ``ProtocolVersionError``（并走 §4 主动断开）.
+
+    该探针在「残留未清」的错修下会转红：误判为循环内 ⇒ ``abort_reconnect_on_version_error`` 返回
+    通用 socketio ``ConnectionError``（cause 链不含 body）⇒ 调用方拿不到 ``ProtocolVersionError``。
+    """
+    from socketio import base_client
+
+    from a2c_smcp.exceptions import ProtocolVersionError
+
+    client = _make_sync_agent()
+    try:
+        _die_sync_reconnect_loop(client, monkeypatch)
+        forget_finished_reconnect_task(client)
+
+        def _4008_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise _sio_4008()
+
+        monkeypatch.setattr(Client, "connect", _4008_connect)
+        with pytest.raises(ProtocolVersionError):
+            client.connect_to_server("http://localhost:1")
+    finally:
+        _clean_registry(client)
+
+
+@pytest.mark.asyncio
+async def test_async_after_stale_entry_4008_maps_to_protocol_version_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """async 镜像：残留清除后手工首连的 4008 仍归 ``ProtocolVersionError``。"""
+    from socketio import base_client
+
+    from a2c_smcp.exceptions import ProtocolVersionError
+
+    client = _make_async_agent()
+    try:
+        await _die_async_reconnect_loop(client, monkeypatch)
+        forget_finished_reconnect_task(client)
+
+        async def _4008_connect(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise _sio_4008()
+
+        monkeypatch.setattr(AsyncClient, "connect", _4008_connect)
+        with pytest.raises(ProtocolVersionError):
+            await client.connect_to_server("http://localhost:1")
+    finally:
+        _clean_registry(client)

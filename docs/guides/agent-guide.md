@@ -139,10 +139,12 @@ class MyAuthProvider(AgentAuthProvider):
   线程亲和的签发器）必须线程安全（或按线程隔离）。
 - **异常语义（按方法 / 路径不同）**：
   - `get_connection_headers` 在每次 `connect()` 起点求值：**首连**时其异常原样冒出（SDK 不包装）；
-    **自动重连循环内**，SDK 只把**传输层异常族**（`OSError` / `TimeoutError`，以及 `httpx` / `httpcore` /
-    `requests` / `urllib3` / `aiohttp` 模块内的异常）规整为 socketio `ConnectionError`，让循环按
-    `reconnection_attempts` / 退避继续重试；其余异常（`TypeError` 等编程错误）原样逃出、不被吞——
-    一次瞬时传输失败不会终结自愈，bug 也不会被静默重试掩盖。
+    **自动重连循环内**，SDK 只把**传输层异常族**（`ConnectionError` / `TimeoutError`，以及 `httpx` /
+    `httpcore` / `requests` / `urllib3` / `aiohttp` 模块内的异常）规整为 socketio `ConnectionError`，让循环
+    按 `reconnection_attempts` / 退避继续重试（缺省 0 = 不限次数）；其余异常原样逃出、不被吞——裸 `OSError`
+    的其它子类（`FileNotFoundError` / `PermissionError` 等本地错误，重试不会自愈）与 `TypeError` 等编程
+    错误同样逃出（例外：`RuntimeError` 属既有握手异常族，循环内仍按 Y10 契约规整；`ValueError` 由上游
+    循环自行吞掉后重试）。一次瞬时传输失败不会终结自愈，bug 也不会被静默重试掩盖。
   - `get_connection_auth` 在上游 Engine.IO 建链处理器内求值，异常**不经过 SDK**：锁定版本 python-engineio
     4.12.3 下处理器异常被上游吞掉，表现为约 1 秒后一个通用的 socketio `ConnectionError`（重连循环按可重试
     处理）；engineio ≥ 4.14 起处理器异常包装重抛为 `ConnectionError('Connect handler failed')`（升级见 #318）。

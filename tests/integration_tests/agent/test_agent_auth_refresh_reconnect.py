@@ -468,7 +468,7 @@ async def test_async_first_connect_provider_error_terminal_state(
 
 # ── 🔴 重连循环内的「循环外异常类型」（审查）：必须被规整 → 有界重试自愈 ─────────
 class _LoopExternalFailureHeadersAuth(_RotatingAgentAuth):
-    """``get_connection_headers`` 抛出**非内建 ConnectionError**（模拟 httpx/requests 的传输异常）。"""
+    """``get_connection_headers`` 抛出传输族异常（``TimeoutError``，不在 HANDSHAKE 首分支内）。"""
 
     def __init__(self, box: dict[str, str]) -> None:
         super().__init__(box)
@@ -478,9 +478,9 @@ class _LoopExternalFailureHeadersAuth(_RotatingAgentAuth):
         self.header_calls += 1
         if self.fail_next_headers > 0:
             self.fail_next_headers -= 1
-            # 裸 OSError：不是内建 ``ConnectionError`` 子类，socketio 重连循环的
-            # ``except (ConnectionError, ValueError)`` 不吞 ⇒ 未规整时会杀死线程/任务。
-            raise OSError("signer transport temporarily down")
+            # TimeoutError：属 SDK 传输族 allow-list，但不是 socketio 重连循环
+            # ``except (ConnectionError, ValueError)`` 的内建 ConnectionError ⇒ 未规整时会杀死线程/任务。
+            raise TimeoutError("signer transport temporarily down")
         return {"X-Route": self.box.get("route", "r1")}
 
 

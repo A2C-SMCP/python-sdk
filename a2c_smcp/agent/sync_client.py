@@ -221,8 +221,9 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
         清入房意图），ERROR 日志可感。首连 / 宿主手工连接的行为不变（4008 仍由 :meth:`connect_to_server`
         还原为 ``ProtocolVersionError``）。
         Inside socketio's reconnect loop a 4008 aborts reconnection instead of retrying forever.
-        #316 补充：重连循环内**传输层异常族**（provider 在 ``connect()`` 内求值可抛 ``OSError`` /
-        ``httpx`` 等）同样规整为 ``ConnectionError`` 让有界重试继续；首连 / 宿主手工连接与编程错误原样透传。
+        #316 补充：重连循环内**传输层异常族**（provider 在 ``connect()`` 内求值可抛 ``TimeoutError`` /
+        ``httpx`` 等）同样规整为 ``ConnectionError`` 让重试继续（次数受 ``reconnection_attempts`` 控制，
+        缺省 0 = 不限）；首连 / 宿主手工连接与编程错误原样透传（``RuntimeError`` 走既有 HANDSHAKE 分支）。
         #316: transport-family errors raised inside the reconnect loop are normalized to
         retryable ``ConnectionError``; first connects and programming errors propagate raw.
         """
@@ -237,9 +238,9 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
             raise loop_error from e
         except Exception as e:  # noqa: BLE001 - 仅规整**重连循环内的传输层异常**；其余原样透传
             # #316：provider 的 ``get_connection_headers`` 等**在 connect() 内求值**的回调可能抛出传输层
-            # 异常（``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` / 裸 ``OSError`` 等）。
+            # 异常（``TimeoutError`` / ``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` 等）。
             # 上游重连循环只吞 ``ConnectionError`` / ``ValueError``，漏网会杀死重连线程、``__disconnect_final``
-            # 不触发 ⇒ 客户端永久失联。故仅对**重连循环内的传输族异常**规整为 ``ConnectionError`` 让有界重试
+            # 不触发 ⇒ 客户端永久失联。故仅对**重连循环内的传输族异常**规整为 ``ConnectionError`` 让重试
             # 继续（helper 内留 sanitized WARNING）；首连 / 宿主手工连接、以及非传输族编程错误（``TypeError``
             # 等）一律原样逃出——可见优于无限静默重试。/ Transport-family errors only, loop only; keep bugs loud.
             loop_error = normalize_loop_external_error(self, e, logger)
