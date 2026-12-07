@@ -24,6 +24,12 @@ from a2c_smcp.computer.mcp_clients.model import (
     MCPServerConnectionState,
 )
 from a2c_smcp.computer.utils import console as console_util
+
+# 展示安全出口的**单一实现**在 computer/utils/display.py（cli 与 inputs/cli_io 共用）；
+# 此处以「as 同名」显式 re-export，供各 CLI 命令模块 `from ...cli.utils import display_text` 使用。
+from a2c_smcp.computer.utils.display import display_exception as display_exception
+from a2c_smcp.computer.utils.display import display_text as display_text
+from a2c_smcp.computer.utils.display import display_width as display_width
 from a2c_smcp.smcp import SMCPTool
 
 # 使用全局 Console（引用模块属性，便于后续动态切换）
@@ -112,17 +118,22 @@ def parse_kv_pairs(text: str | None) -> dict[str, Any] | None:
         # 合法 JSON 但不是对象（如数组/字符串/数字），给出明确错误
         raise ValueError('JSON 字符串必须是对象类型（例如 {"k":"v"}）')
     result: dict[str, Any] = {}
+    idx = 0
     for seg in s.split(","):
         seg = seg.strip()
         if seg == "":
             continue
+        idx += 1
+        # 错误文案**只报位置与形状，绝不回显原文**（#310）：``--auth`` / ``--headers`` 的值是凭据，
+        # 一段漏写冒号的 ``token`` 会被旧文案原样打到终端（并再经上游 ``{e}`` 回显一次）。
+        # Report position only: echoing the raw segment leaks the credential the user just typed.
         if ":" not in seg:
-            raise ValueError(f"无效的键值对: {seg}，应为 key:value 形式")
+            raise ValueError(f"第 {idx} 个键值对缺少 ':'（应为 key:value 形式）")
         k, v = seg.split(":", 1)
         k = k.strip()
         v = v.strip()
         if not k:
-            raise ValueError(f"无效的键名: '{seg}'")
+            raise ValueError(f"第 {idx} 个键值对的键名为空（应为 key:value 形式）")
         result[k] = v
     return result if result else None
 
@@ -174,18 +185,18 @@ def print_status(comp: Computer) -> None:
             base_url = getattr(eio, "base_url", "N/A")
         else:
             base_url = "N/A"
-        conn_table.add_row("Server URL", str(base_url))
+        conn_table.add_row("Server URL", display_text(base_url))
 
         # 客户端 ID (EngineIO SID)
         # 中文: 客户端总 ID，区别于各 Namespace 的 SID / English: Client ID (EngineIO level), different from namespace SIDs
         client_sid = getattr(eio, "sid", "N/A") if eio else "N/A"
-        conn_table.add_row("Client ID", str(client_sid))
+        conn_table.add_row("Client ID", display_text(client_sid))
 
         # Office ID (房间)
         office_id = getattr(client, "office_id", None)
         conn_table.add_row(
             "Office ID (房间)",
-            str(office_id) if office_id else "[dim]未加入 / Not joined[/dim]",
+            display_text(office_id) if office_id else "[dim]未加入 / Not joined[/dim]",
         )
 
         console.print(conn_table)
@@ -198,7 +209,7 @@ def print_status(comp: Computer) -> None:
             ns_table.add_column("SID", style="yellow")
 
             for namespace, sid in client.namespaces.items():
-                ns_table.add_row(namespace, str(sid))
+                ns_table.add_row(display_text(namespace), display_text(sid))
 
             console.print(ns_table)
             console.print()  # 空行分隔
@@ -223,7 +234,7 @@ def print_status(comp: Computer) -> None:
     table.add_column("Status", style="magenta")
     for s in statuses:
         label = _format_activation_status(s.activation, s.connection)
-        table.add_row(s.name, s.bundle_id, label)
+        table.add_row(display_text(s.name), display_text(s.bundle_id), label)  # markup-safe: label 为固定状态标签（含有意样式）
     console.print(table)
 
 
@@ -237,7 +248,11 @@ def print_tools(tools: list[SMCPTool]) -> None:
     table.add_column("Description")
     table.add_column("Json Return")
     for t in tools:
-        table.add_row(t.get("name", ""), (t.get("description") or "")[:80], "Yes" if t.get("return_schema") else "No")
+        table.add_row(
+            display_text(t.get("name", "")),
+            display_text((t.get("description") or "")[:80]),
+            "Yes" if t.get("return_schema") else "No",
+        )
     console.print(table)
 
 
@@ -254,7 +269,7 @@ def print_mcp_config(config: dict[str, Any]) -> None:
     s_table.add_column("Type")
     s_table.add_column("Disabled")
     for name, cfg in servers.items():
-        s_table.add_row(name, cfg.get("type", ""), "Yes" if cfg.get("disabled") else "No")
+        s_table.add_row(display_text(name), display_text(cfg.get("type", "")), "Yes" if cfg.get("disabled") else "No")
     console.print(s_table)
 
     console.print("[bold]Inputs:[/bold]")
@@ -263,5 +278,9 @@ def print_mcp_config(config: dict[str, Any]) -> None:
     i_table.add_column("Type")
     i_table.add_column("Description")
     for i in inputs:
-        i_table.add_row(i.get("id", ""), i.get("type", ""), (i.get("description") or "")[:60])
+        i_table.add_row(
+            display_text(i.get("id", "")),
+            display_text(i.get("type", "")),
+            display_text((i.get("description") or "")[:60]),
+        )
     console.print(i_table)

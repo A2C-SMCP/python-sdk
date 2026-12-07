@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from a2c_smcp.computer.cli.utils import console, console_err
+from a2c_smcp.computer.cli.utils import console, console_err, display_exception, display_text
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.identity import ComputerIdentityError, reset_computer_id
 
@@ -46,10 +46,10 @@ def reset_identity_cli(env: Mapping[str, str] | None = None) -> int:
     try:
         new_id = reset_computer_id(env=env)
     except ComputerIdentityError as e:
-        console_err.print(f"[red]❌ 重置失败 / reset failed: {e}[/red]")
+        console_err.print(f"[red]❌ 重置失败 / reset failed: {display_exception(e)}[/red]")
         return 1
-    console.print(f"[green]✅ 已重置 Computer 身份 / identity reset: {new_id}[/green]")
-    console.print(f"[yellow]{_RESTART_HINT}[/yellow]")
+    console.print(f"[green]✅ 已重置 Computer 身份 / identity reset: {display_text(new_id)}[/green]")
+    console.print(f"[yellow]{_RESTART_HINT}[/yellow]")  # markup-safe: 模块内固定字面量
     return 0
 
 
@@ -73,8 +73,8 @@ async def repl_dispatch(comp: Computer, parts: list[str]) -> None:
         new_id = await client.reset_identity() if client is not None else reset_computer_id(env=getattr(comp, "env", None))
     except RuntimeError as e:
         # RuntimeError：已连接拒绝；ComputerIdentityError（其子类）：文件不可写 / 目录异常
-        console.print(f"[red]❌ 重置失败 / reset failed: {e}[/red]")
+        console.print(f"[red]❌ 重置失败 / reset failed: {display_exception(e)}[/red]")
         return
 
-    console.print(f"[green]✅ 已重置 Computer 身份 / identity reset: {new_id}[/green]")
-    console.print(f"[yellow]{_RESTART_HINT}[/yellow]")
+    console.print(f"[green]✅ 已重置 Computer 身份 / identity reset: {display_text(new_id)}[/green]")
+    console.print(f"[yellow]{_RESTART_HINT}[/yellow]")  # markup-safe: 模块内固定字面量

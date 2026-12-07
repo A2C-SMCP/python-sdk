@@ -22,11 +22,10 @@ import contextlib
 from collections.abc import Iterator
 from typing import Any
 
-from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
-from a2c_smcp.computer.cli.utils import console
+from a2c_smcp.computer.cli.utils import console, display_text
 
 
 @contextlib.contextmanager
@@ -59,16 +58,22 @@ def refresh_summary_table(rows: list[dict[str, Any]]) -> Table:
     """
     table = Table(title="Refresh summary", header_style="bold magenta")
     for col in ("Marketplace", "Status", "Skills"):
-        table.add_column(col)
+        table.add_column(col)  # markup-safe: 列名为固定字面量元组
     has_detail = any(r.get("message") for r in rows)
     if has_detail:
         table.add_column("Detail")
     marks = {"updated": "✓", "unchanged": "·", "missing": "✗", "validation": "✗"}
     for r in rows:
         status = str(r.get("status", "?"))
-        # 账本键（name）与错误文案都可含不可信文本（手编账本 / 清单来源），rich 标记必须转义（#263）。
-        row = [escape(str(r.get("name", ""))), f"{marks.get(status, '?')} {status}", str(r.get("skills", "—"))]
+        # 账本键（name）与错误文案都可含不可信文本（手编账本 / 清单来源），rich 标记必须转义（#263）；
+        # #310 起统一走 display_text（额外清掉控制字符 / 方向覆写）。`status` 目前只取内部四个固定值，
+        # 但同样是单元格，照样过出口——未来来源变化时不会留洞。
+        row = [
+            display_text(r.get("name", "")),
+            display_text(f"{marks.get(status, '?')} {status}"),
+            display_text(r.get("skills", "—")),
+        ]
         if has_detail:
-            row.append(escape(str(r.get("message") or "")))
-        table.add_row(*row)
+            row.append(display_text(r.get("message") or ""))
+        table.add_row(*row)  # markup-safe: row 各段在上一行构造时已逐段 display_text
     return table

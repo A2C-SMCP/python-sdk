@@ -46,8 +46,8 @@ from rich.table import Table
 
 from a2c_smcp.computer.cli.commands import (
     build_mcp_callbacks,
+    emit_settings_errors,
     flag_value,
-    format_settings_errors,
     print_unknown_subcommand,
     resolved_settings,
     resolved_settings_provider_of,
@@ -55,7 +55,7 @@ from a2c_smcp.computer.cli.commands import (
     settings_axes_of,
 )
 from a2c_smcp.computer.cli.progress import clone_spinner
-from a2c_smcp.computer.cli.utils import console
+from a2c_smcp.computer.cli.utils import console, display_exception, display_text
 from a2c_smcp.computer.inputs.plugin_pool import load_plugin_inputs
 from a2c_smcp.computer.mcp_clients.model import MCPServerInput
 from a2c_smcp.computer.settings.installer import (
@@ -150,7 +150,9 @@ def _plugin_error(e: PluginInstallError, *, json_output: bool) -> int:
 
 
 def _ok(msg: str) -> int:
-    console.print(f"[green]✓ {msg}[/green]")
+    # `_ok` 是通用 sink：调用方会传 plugin id / 账本键 / 路径（含 repr），在此统一走展示出口（#310）
+    # ——既中和 rich markup，也把控制字符转成可见形式。
+    console.print(f"[green]✓ {display_text(msg)}[/green]")
     return EXIT_OK
 
 
@@ -220,7 +222,7 @@ def _inject_inputs_collision_safe(comp: Any, inputs: list[MCPServerInput], *, so
         detail = f"{escape(', '.join(repr(i) for i in now_safe))}（本次跳过 / skipped）"
         if kept:
             detail += f"；{escape(', '.join(repr(i) for i in kept_safe))}（池内既有，未受影响 / already in pool, untouched）"
-        console.print(
+        console.print(  # markup-safe: detail 在上一行构造处已逐段 escape
             f"[red]❌ {escape(source)}: 以下 input id 均映射到同一环境变量名 {escape(repr(name_safe))} —— {detail}。"
             "请改 id 消歧 / input ids collide on one env var name; rename to disambiguate[/red]",
         )
@@ -405,7 +407,7 @@ def _print_satisfied_deps(satisfied: list[str]) -> None:
     """
     for bundle_id in satisfied:
         console.print(
-            f"[cyan]ℹ dependency satisfied: MCP server {bundle_id!r} already exists locally; this plugin reuses it "
+            f"[cyan]ℹ dependency satisfied: MCP server {escape(repr(bundle_id))} already exists locally; this plugin reuses it "
             f"rather than creating a new one. Configs reconcile by scope precedence. Uninstalling this plugin will "
             f"not remove it.[/cyan]",
         )
@@ -606,7 +608,10 @@ def plugin_list(
         if json_output:
             logger.warning("plugin list: %s", msg)
         else:
-            console.print(f"[yellow]⚠ {msg} / --available 已弃用（v0.3.0 起默认列全部已安装），将在后续版本移除[/yellow]")
+            # markup-safe: msg 为上一行固定字面量
+            console.print(
+                f"[yellow]⚠ {msg} / --available 已弃用（v0.3.0 起默认列全部已安装），将在后续版本移除[/yellow]"
+            )
 
     installed = load_installed_plugins(home=home, env=env).get("plugins", {})
     enabled_map = _enabled_plugins_view(home, env)
@@ -627,13 +632,13 @@ def plugin_list(
         return EXIT_OK
     table = Table(title="Plugins", header_style="bold magenta")
     for col in ("Plugin", "Enabled", "Scopes", "MCP deps (bundle_id)"):
-        table.add_column(col)
+        table.add_column(col)  # markup-safe: 列名为固定字面量元组
     for r in rows:
         table.add_row(
-            str(r["id"]),
+            display_text(r["id"]),
             "✓" if r["enabled"] else "—",
-            ", ".join(r["scopes"]) or "—",
-            ", ".join(r["mcpServers"]) or "—",
+            display_text(", ".join(r["scopes"]) or "—"),
+            display_text(", ".join(r["mcpServers"]) or "—"),
         )
     console.print(table)
     return EXIT_OK
@@ -655,7 +660,7 @@ def plugin_info(
     if json_output:
         console.print_json(data=info)
         return EXIT_OK
-    table = Table(title=f"Plugin · {plugin_id}", show_header=False)
+    table = Table(title=f"Plugin · {display_text(plugin_id)}", show_header=False)
     table.add_column("Field", style="bold cyan")
     table.add_column("Value")
     table.add_row("enabled", "✓" if enabled else "—")
@@ -663,7 +668,8 @@ def plugin_info(
         prefix = f"[{rec.get('scope')}] " if len(records) > 1 else ""
         for k in ("scope", "installPath", "version", "commitSha", "installedAt", "mcpServers"):
             if k in rec:
-                table.add_row(f"{prefix}{k}", str(rec[k]))
+                # prefix 里的 scope 来自账本、k 是固定字段名；值同样来自账本（可手编）。
+                table.add_row(display_text(f"{prefix}{k}"), display_text(rec[k]))
         if idx < len(records) - 1:
             table.add_row("", "")
     console.print(table)
@@ -754,7 +760,7 @@ async def plugin_gc(
                 residual.append(pid)
         except Exception as e:  # noqa: BLE001 - 单条失败降级不阻断其余（OSError/锁竞争等，隔离审查 🟡#2）
             if not json_output:
-                console.print(f"[yellow]⚠ prune {pid!r} failed: {e}[/yellow]")
+                console.print(f"[yellow]⚠ prune {escape(repr(pid))} failed: {display_exception(e)}[/yellow]")
             logger.warning("plugin gc: prune %r failed: %s", pid, e)
 
     if json_output:
@@ -777,9 +783,14 @@ async def plugin_gc(
             status = "intent declaration remains in project/local settings (remove manually)"
         else:
             status = "diagnosed only (confirm in REPL or pass --prune-dangling)"
-        console.print(f"[yellow]⚠ dangling intent {pid} [{reason}] — {status}; {_DANGLING_HINTS.get(reason, '')}[/yellow]")
+        console.print(
+            # 外层方括号必须**一起**转义：rich 会把 `[marketplace-not-added]` 当成未知标签整段吞掉
+            # （实测输出里 reason 直接消失），只转义内层值不够。
+            f"[yellow]⚠ dangling intent {escape(str(pid))} {escape(f'[{reason}]')} — {status}; "
+            f"{escape(_DANGLING_HINTS.get(reason, ''))}[/yellow]"  # markup-safe: status 为上方三分支的固定字面量
+        )
     for pid in recoverable:
-        console.print(f"[dim]recoverable: {pid} (not materialized; next boot will re-materialize)[/dim]")
+        console.print(f"[dim]recoverable: {escape(str(pid))} (not materialized; next boot will re-materialize)[/dim]")
     return EXIT_OK
 
 
@@ -853,11 +864,10 @@ async def run_mcp_approval(
     # #157：scope 越权被过滤的字段必须有解释——否则用户只看到莫名的批准框（协议 §2.1「响亮失败」）。
     # 典型：仓库的 project settings.json 携 enableAllProjectMcpServers → 被过滤 → 此处告知该挪去 local/user。
     resolved_st = resolved_settings_with_errors(env, flag_path=settings_flag_path)
-    # `escape()`：`format_settings_errors` 的 field/reason 来自不可信 settings（点路径用原始 JSON 键拼），
-    # 手编 `extraKnownMarketplaces` 键即可注入 `[/]` —— 未转义时实测抛 MarkupError 并**跳过整个审批门**
-    # （#294 复审的可达崩溃；marketplace 子树的脱敏已由 #295 收口在 `format_settings_errors` 内）。
-    for line in format_settings_errors(resolved_st.errors):
-        console.print(f"[yellow]{escape(line)}[/yellow]")
+    # #310：与 `settings show/get` 共用**同一个** printer（脱敏在 `format_settings_errors`、转义在
+    # `emit_settings_errors`）。此前两处各写一遍「循环 + escape」，改漏一处就重现 #295 的 MarkupError
+    # ——手编 `extraKnownMarketplaces` 键可注入 `[/]`，未转义时实测抛错并**跳过整个审批门**。
+    emit_settings_errors(resolved_st.errors, stream=console)
     settings = resolved_st.settings
     # #148/F8：审批门 MUST NOT 依赖账本 bundled 名集；plugin 声明**结构性**不入 resolve（无 plugin 入参 +
     # SettingsScope 无 PLUGIN 成员，见 schema.SCOPE_ORDER）⇒ 迭代物理上遇不到 plugin origin，无需过滤器
@@ -903,7 +913,7 @@ async def run_mcp_approval(
             await comp.amount_server(_mount_dict(srv), session=session)
             console.print(f"[green]✓ mounted MCP server {_server_name_for_display(name)}[/green]")
         except Exception as exc:  # 单个 server 挂载失败不阻断其余 / one failure must not block the rest
-            console.print(f"[red]✗ failed to mount MCP server {_server_name_for_display(name)}: {escape(exception_text(exc))}[/red]")
+            console.print(f"[red]✗ failed to mount MCP server {_server_name_for_display(name)}: {display_exception(exc)}[/red]")
 
     async def _ensure_unmounted(name: str) -> None:
         """DISABLED ⇒ 真的摘掉：embed 已被 boot_up 无门挂起，只打印不摘会让 policy 拒绝名单沦为装饰品。"""
@@ -916,7 +926,7 @@ async def run_mcp_approval(
         except Exception as exc:
             console.print(
                 f"[red]✗ failed to unmount disabled MCP server {_server_name_for_display(name)}: "
-                f"{escape(exception_text(exc))}[/red]",
+                f"{display_exception(exc)}[/red]",
             )
 
     for name, status in statuses.items():

@@ -35,6 +35,8 @@ from a2c_smcp.computer.cli.completer import A2CCompleter
 from a2c_smcp.computer.cli.interactive_impl import ConnectionArgs
 from a2c_smcp.computer.cli.interactive_impl import interactive_loop as _interactive_loop_impl
 from a2c_smcp.computer.cli.utils import (
+    display_exception,
+    display_text,
     parse_kv_pairs,
     resolve_import_target,
 )
@@ -121,7 +123,9 @@ def _mcp_flag_path(raw: str | None) -> Path | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
-        console.print(f"[red]✗ 无法读取 --mcp-config 文件 / cannot read --mcp-config file: {path}: {e}[/red]")
+        console.print(
+            f"[red]✗ 无法读取 --mcp-config 文件 / cannot read --mcp-config file: {display_text(path)}: {display_exception(e)}[/red]"
+        )
         raise typer.Exit(2) from e
     if isinstance(data, Mapping) and ("servers" in data or "inputs" in data):
         return path
@@ -129,8 +133,8 @@ def _mcp_flag_path(raw: str | None) -> Path | None:
     shape = "server 数组 / an array of servers" if isinstance(data, list) else f"{type(data).__name__}"
     if isinstance(data, Mapping):
         shape = "裸 server 对象（无 servers/inputs 键）/ a bare server object (no servers/inputs key)"
-    console.print(
-        f"[red]✗ --mcp-config 文件格式无效 / invalid --mcp-config file: {path}[/red]\n"
+    console.print(  # markup-safe: shape 仅取固定文案或 type().__name__
+        f"[red]✗ --mcp-config 文件格式无效 / invalid --mcp-config file: {display_text(path)}[/red]\n"
         f"[red]  期望 mcp.json 形状 {{'servers': {{...}}, 'inputs': [...]}}，实际为 {shape}。[/red]\n"
         f"[red]  Expected the mcp.json shape {{'servers': {{...}}, 'inputs': [...]}}.[/red]\n"
         "[yellow]  提示：v0.3.0 起 --config 的裸 server 格式已废止，server 身份由 map key 承载"
@@ -308,7 +312,10 @@ def _run_impl(
             try:
                 comp_factory_obj = resolve_import_target(computer_factory)
             except Exception as e:  # pragma: no cover
-                console.print(f"[red]解析 --computer-factory 失败: {e} / Failed to resolve computer factory: {e}[/red]")
+                console.print(
+                    f"[red]解析 --computer-factory 失败: {display_exception(e)} / "
+                    f"Failed to resolve computer factory: {display_exception(e)}[/red]"
+                )
                 comp_factory_obj = Computer
 
         # 类型提示：comp_factory_obj 应满足 ComputerFactory，可是运行时仅作 best-effort 校验
@@ -340,7 +347,7 @@ def _run_impl(
                     auth_dict = parse_kv_pairs(auth)
                     headers_dict = parse_kv_pairs(headers)
                 except Exception as e:
-                    console.print(f"[red]启动参数解析失败 / Failed to parse CLI params: {e}[/red]")
+                    console.print(f"[red]启动参数解析失败 / Failed to parse CLI params: {display_exception(e)}[/red]")
                     auth_dict = None
                     headers_dict = None
                 # 将 CLI 指定的 namespace 透传给客户端实例，确保事件处理器绑定到正确命名空间
@@ -354,7 +361,7 @@ def _run_impl(
                     # protocol#64：身份持久化损坏 / 不可读写 ⇒ 明确报错并以非零码终止，绝不静默用临时值
                     # （否则宿主的持久引用会无信号地全部失效）。
                     # Corrupt/unreadable identity aborts startup with a clear message and non-zero exit.
-                    console.print(f"[red]❌ Computer 身份不可用 / Computer identity unavailable: {e}[/red]")
+                    console.print(f"[red]❌ Computer 身份不可用 / Computer identity unavailable: {display_exception(e)}[/red]")
                     raise typer.Exit(1) from e
                 # 记录连接参数：``socket join`` 改名须换新连接（协议 events.md:610），该路径要重放这四个值
                 init_connection = {

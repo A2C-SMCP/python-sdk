@@ -50,6 +50,7 @@ def render_banner(comp: Any, home: Path | None, env: Mapping[str, str] | None) -
             "  • [cyan]server add @<file>[/cyan]          add an MCP server\n"
             "  • [cyan]help[/cyan]                        full command list"
         )
-        console.print(Panel(body, expand=False, border_style="cyan"))
+        # body 是本函数内的纯字面量（上面的固定引导文案），含**有意**的 rich 标签。
+        console.print(Panel(body, expand=False, border_style="cyan"))  # markup-safe: 固定引导文案字面量
         return
-    console.print(f"[bold]A2C Computer[/bold]  ·  {plugins} plugins  ·  {servers} servers")
+    console.print(f"[bold]A2C Computer[/bold]  ·  {plugins} plugins  ·  {servers} servers")  # markup-safe: 均为 len() 计数
