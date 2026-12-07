@@ -93,10 +93,13 @@ class _AuthRecordingNamespace(MockComputerServerNamespace):
         self.join_record: list[tuple[str, dict]] = []
         self.joined = asyncio.Event()
         self.connect_count = 0
+        self.route_headers: list[str | None] = []
 
     async def on_connect(self, sid: str, environ: dict, auth: dict | None = None) -> bool:  # type: ignore[override]
         result = await super().on_connect(sid, environ, auth)
         self.connect_count += 1
+        # 线上观测 provider headers 的实际值（不是 Agent 侧调用计数；WSGI 约定 HTTP_ 前缀 + 下划线）
+        self.route_headers.append(environ.get("HTTP_X_ROUTE"))
         return result
 
     async def on_server_join_office(self, sid: str, data: Any):  # type: ignore[override]
@@ -122,10 +125,13 @@ class _SyncAuthRecordingNamespace(MockSyncSMCPNamespace):
         self.join_record: list[tuple[str, dict]] = []
         self.join_event = threading.Event()
         self.connect_count = 0
+        self.route_headers: list[str | None] = []
 
     def on_connect(self, sid: str, environ: dict, auth: dict | None = None) -> bool:  # type: ignore[override]
         result = super().on_connect(sid, environ, auth)
         self.connect_count += 1
+        # 线上观测 provider headers 的实际值（与 async 镜像同口径）
+        self.route_headers.append(environ.get("HTTP_X_ROUTE"))
         return result
 
     def on_server_join_office(self, sid: str, data: Any = None, *_extra: Any) -> Any:  # type: ignore[override]
@@ -503,6 +509,7 @@ async def test_async_reconnect_headers_loop_external_error_self_heals(
         ns.joined.clear()
         provider.valid_token = _TOKEN_B
         box["token"] = _TOKEN_B
+        box["route"] = "r2"
         auth.fail_next_headers = 1
         ws = agent.eio.ws
         assert ws is not None
@@ -515,6 +522,9 @@ async def test_async_reconnect_headers_loop_external_error_self_heals(
         # 自证：注入的 headers 失败确实被消费、且 headers 被多次求值（不是一次性缓存）
         assert auth.fail_next_headers == 0, "注入的 headers 失败未被消费（用例未覆盖 OSError 路径）"
         assert auth.header_calls >= 2, "headers 必须随每次连接尝试重新求值"
+        # 线上观测：首连 CONNECT 带 r1，自愈后的重连 CONNECT 必须带**当前** r2（杀「只缓存首连 headers」错修）
+        assert ns.route_headers[0] == "r1", f"首连 CONNECT 的 X-Route 必须是 r1（实际: {ns.route_headers}）"
+        assert ns.route_headers[-1] == "r2", f"重连 CONNECT 必须携带 provider 当前 headers（实际: {ns.route_headers}）"
     finally:
         await agent.disconnect()
 
@@ -543,6 +553,7 @@ def test_sync_reconnect_headers_loop_external_error_self_heals(
         ns.join_event.clear()
         provider.valid_token = _TOKEN_B
         box["token"] = _TOKEN_B
+        box["route"] = "r2"
         auth.fail_next_headers = 1
         ws = agent.eio.ws
         assert ws is not None
@@ -559,5 +570,8 @@ def test_sync_reconnect_headers_loop_external_error_self_heals(
         assert ns.join_event.wait(timeout=_CONNECT_TIMEOUT), "循环外异常后必须仍能入房"
         assert auth.fail_next_headers == 0, "注入的 headers 失败未被消费（用例未覆盖 OSError 路径）"
         assert auth.header_calls >= 2, "headers 必须随每次连接尝试重新求值"
+        # 线上观测（sync 镜像）：首连 r1，自愈后的重连 CONNECT 必须带当前 r2
+        assert ns.route_headers[0] == "r1", f"首连 CONNECT 的 X-Route 必须是 r1（实际: {ns.route_headers}）"
+        assert ns.route_headers[-1] == "r2", f"重连 CONNECT 必须携带 provider 当前 headers（实际: {ns.route_headers}）"
     finally:
         agent.disconnect()

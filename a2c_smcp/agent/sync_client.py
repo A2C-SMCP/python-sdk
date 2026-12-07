@@ -61,7 +61,6 @@ from a2c_smcp.smcp import (
     UpdateToolListNotification,
 )
 from a2c_smcp.utils.blob import PutBlobResult, drain_blob_sync, pump_blob_sync
-from a2c_smcp.utils.diagnostics import exception_text
 from a2c_smcp.utils.handshake import (
     DEFAULT_HANDSHAKE_TRANSPORTS,
     HANDSHAKE_CONNECT_ERRORS,
@@ -82,6 +81,7 @@ from a2c_smcp.utils.office import (
 from a2c_smcp.utils.reconnect import (
     disconnect_aborting_reconnect,
     forget_finished_reconnect_task,
+    normalize_loop_external_error,
     translate_reconnect_attempt_error,
 )
 
@@ -221,6 +221,10 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
         清入房意图），ERROR 日志可感。首连 / 宿主手工连接的行为不变（4008 仍由 :meth:`connect_to_server`
         还原为 ``ProtocolVersionError``）。
         Inside socketio's reconnect loop a 4008 aborts reconnection instead of retrying forever.
+        #316 补充：重连循环内**传输层异常族**（provider 在 ``connect()`` 内求值可抛 ``OSError`` /
+        ``httpx`` 等）同样规整为 ``ConnectionError`` 让有界重试继续；首连 / 宿主手工连接与编程错误原样透传。
+        #316: transport-family errors raised inside the reconnect loop are normalized to
+        retryable ``ConnectionError``; first connects and programming errors propagate raw.
         """
         # 残留的「已结束重连任务」会让本次连接之后的掉线永不自动重连（见 forget_finished_reconnect_task）
         forget_finished_reconnect_task(self)
@@ -231,20 +235,16 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
             if loop_error is None or loop_error is e:
                 raise
             raise loop_error from e
-        except Exception as e:  # noqa: BLE001 - 仅重连循环内规整；首连/宿主手工连接原样透传
-            # #316：provider 的 ``get_connection_headers`` 等**在 connect() 内求值**的回调可能抛出
-            # 循环外异常类型（``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` / 裸
-            # ``OSError`` 等——它们都不是内建 ``ConnectionError`` 子类）。上游重连循环只吞
-            # ``ConnectionError`` / ``ValueError``，漏网异常会杀死重连线程/任务：不再重试、
-            # ``__disconnect_final`` 不触发 ⇒ 客户端永久失联。故**仅当本次调用来自重连循环**时，
-            # 复用既有 Y10 契约（:func:`translate_reconnect_attempt_error`）规整为 ``ConnectionError``
-            # 让有界重试继续；首连 / 宿主手工连接维持原生透传（``loop_error is None`` ⇒ ``raise``）。
-            loop_error = translate_reconnect_attempt_error(self, e, logger)
+        except Exception as e:  # noqa: BLE001 - 仅规整**重连循环内的传输层异常**；其余原样透传
+            # #316：provider 的 ``get_connection_headers`` 等**在 connect() 内求值**的回调可能抛出传输层
+            # 异常（``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` / 裸 ``OSError`` 等）。
+            # 上游重连循环只吞 ``ConnectionError`` / ``ValueError``，漏网会杀死重连线程、``__disconnect_final``
+            # 不触发 ⇒ 客户端永久失联。故仅对**重连循环内的传输族异常**规整为 ``ConnectionError`` 让有界重试
+            # 继续（helper 内留 sanitized WARNING）；首连 / 宿主手工连接、以及非传输族编程错误（``TypeError``
+            # 等）一律原样逃出——可见优于无限静默重试。/ Transport-family errors only, loop only; keep bugs loud.
+            loop_error = normalize_loop_external_error(self, e, logger)
             if loop_error is None:
                 raise
-            # 非连接类异常（provider / 上游编程错误）在此规整后不再带 traceback 逃出：留一条 **sanitized**
-            # WARNING，避免「无限静默重连」掩盖根因；不附 exc_info（异常消息可能含宿主数据 / secret）。
-            logger.warning("重连尝试失败（非连接类异常，已规整以继续有界重试）: %s", exception_text(e))
             raise loop_error from e
 
     def disconnect(self) -> None:

@@ -32,7 +32,12 @@ from a2c_smcp.agent.sync_client import SMCPAgentClient
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.socketio.client import SMCPComputerClient
 from a2c_smcp.smcp import SMCP_NAMESPACE
-from a2c_smcp.utils.reconnect import forget_finished_reconnect_task, in_reconnect_loop
+from a2c_smcp.utils.reconnect import (
+    forget_finished_reconnect_task,
+    in_reconnect_loop,
+    is_transient_transport_error,
+    normalize_loop_external_error,
+)
 
 _DEADLINE = 3.0
 _QUIESCENCE = 0.2
@@ -415,33 +420,82 @@ def test_sync_abort_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == 2
 
 
-def test_in_reconnect_loop_stack_fallback_before_task_assignment() -> None:
-    """#316 竞态兜底：``_reconnect_task`` 尚未赋值时，用**上游模块内**的 ``_handle_reconnect`` 帧识别循环.
+def test_in_reconnect_loop_reconnecting_clients_fallback_before_task_assignment() -> None:
+    """#316 竞态兜底：``_reconnect_task`` 尚未赋值时，以**上游 ``reconnecting_clients`` 列表**识别循环.
 
-    上游在 ``start_background_task(...)`` **之后**才赋值；sync 线程可能因随机负延迟在赋值前进入
-    ``connect()``——只靠任务身份会把这次调用误判成「首连」，令异常规整失效、重连线程死亡。
-    兜底只认 ``socketio.*`` / ``engineio.*`` 模块内的同名帧（宿主同名包装函数不得误判）。
+    上游 ``_handle_reconnect`` 进入循环时、首拍 ``connect()`` 之前就把自身 append 到
+    ``socketio.base_client.reconnecting_clients``；而 ``_reconnect_task`` 是在
+    ``start_background_task(...)`` **之后**才赋值——sync 线程可能因随机负延迟在赋值前进入
+    ``connect()``，只靠任务身份会把这次调用误判成「首连」（异常规整失效、重连线程死亡）。
+    兜底按**对象身份**查该列表；不能用「列表非空」代替（多客户端并存时误判）。
     """
+    from socketio import base_client
 
     class _Client:
         _reconnect_task = None
 
     client = _Client()
+    other = _Client()
+    try:
+        # 正对照：本客户端在列表中（赋值前的真实上游状态，5.13/5.14.3/5.17 均如此）⇒ 判为循环内
+        base_client.reconnecting_clients.append(client)
+        assert in_reconnect_loop(client) is True
 
-    # 正对照：伪造 socketio 模块内的 `_handle_reconnect` 帧（赋值前的真实调用栈形态）
-    ns: dict[str, Any] = {"__name__": "socketio.client"}
-    exec("def _handle_reconnect(cb):\n    return cb()\n", ns)  # noqa: S102 - 测试内构造帧
-    assert ns["_handle_reconnect"](lambda: in_reconnect_loop(client)) is True
+        # 负对照：只有**其它**客户端在列表中 ⇒ 按身份不得误判；空表同样不得误判
+        base_client.reconnecting_clients.remove(client)
+        base_client.reconnecting_clients.append(other)
+        assert in_reconnect_loop(client) is False
+        base_client.reconnecting_clients.remove(other)
+        assert in_reconnect_loop(client) is False
+    finally:
+        for c in (client, other):
+            while c in base_client.reconnecting_clients:
+                base_client.reconnecting_clients.remove(c)
 
-    # 负对照：宿主（本测试模块）里的同名函数不得被误判
-    assert _call_local_same_name(client) is False
-    assert in_reconnect_loop(client) is False  # 普通调用栈不得误判
+
+# ── #316：catch-all 规整的**传输族 allow-list**（架构师审查：编程错误必须可见） ──────────────
+def test_is_transient_transport_error_allow_list() -> None:
+    """只放行传输族：``OSError``/``TimeoutError`` + httpx/httpcore/requests/urllib3/aiohttp 模块内异常.
+
+    ``TypeError`` / ``AttributeError`` / 任意自定义异常 ⇒ ``False``（不得把编程错误吞成无限重试）。
+    """
+    assert is_transient_transport_error(OSError("boom")) is True
+    assert is_transient_transport_error(TimeoutError("slow")) is True
+    # 内建 ConnectionError / socket.timeout 都是 OSError 子类
+    assert is_transient_transport_error(ConnectionError("reset")) is True
+
+    def _fake(name: str, module: str) -> BaseException:
+        return type(name, (Exception,), {"__module__": module})()
+
+    for root in ("httpx", "httpcore", "requests", "urllib3", "aiohttp"):
+        assert is_transient_transport_error(_fake("Boom", f"{root}._client")) is True, root
+    # 顶层包前缀匹配而非子串包含（"myhttpx" 不在 allow-list）
+    assert is_transient_transport_error(_fake("Boom", "myhttpx.client")) is False
+    # 非传输族：编程错误可见
+    assert is_transient_transport_error(TypeError("signature drift")) is False
+    assert is_transient_transport_error(AttributeError("gone")) is False
+    assert is_transient_transport_error(RuntimeError("custom")) is False
 
 
-def _call_local_same_name(client: Any) -> bool:
-    """在**非上游模块**里定义同名函数：模块校验必须把它排除。"""
+def test_normalize_loop_external_error_only_inside_loop_and_transport_family() -> None:
+    """三态：循环内传输族 → ``ConnectionError``（可重试）；循环外 / 循环内非传输族 → ``None``（原样抛）."""
+    import logging
 
-    def _handle_reconnect() -> bool:
-        return in_reconnect_loop(client)
+    logger = logging.getLogger(__name__)
 
-    return _handle_reconnect()
+    async def _body() -> None:
+        client = MagicMock()
+        # ① 循环内（当前任务即 _reconnect_task）+ 传输族 ⇒ 规整，且 WARNING 带异常类型名
+        client._reconnect_task = asyncio.current_task()
+        err = normalize_loop_external_error(client, OSError("signer down"), logger)
+        assert isinstance(err, SioConnError)
+        assert "OSError" in str(err)
+
+        # ② 循环内 + 非传输族（编程错误）⇒ None，让 traceback 逃出（架构师 🔴 关注点）
+        assert normalize_loop_external_error(client, TypeError("signature drift"), logger) is None
+
+        # ③ 循环外（首连 / 宿主手工连接）⇒ None，原生透传契约不变（即使异常是传输族）
+        client._reconnect_task = None
+        assert normalize_loop_external_error(client, OSError("dial fail"), logger) is None
+
+    asyncio.run(_body())

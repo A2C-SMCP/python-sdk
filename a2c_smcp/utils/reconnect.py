@@ -21,7 +21,7 @@ socketio 自动重连窗口的共享护栏 / Shared guards for socketio's auto-r
    统一为：置中止位 + ERROR 日志 + 交还一个 ``ConnectionError`` 让循环下一拍中止 ⇒ 上游触发
    ``__disconnect_final`` ⇒ 既有钩子清意图。
 
-**依赖上游私有属性与帧名**（``_reconnect_task`` / ``_reconnect_abort`` / ``_handle_reconnect`` 帧名）：这是唯一可用的接缝（公开的
+**依赖上游私有属性**（``_reconnect_task`` / ``_reconnect_abort`` / ``reconnecting_clients``）：这是唯一可用的接缝（公开的
 ``shutdown()`` 在「已连接」时只做 ``disconnect()``、不适用于「重连循环内部」），已按 5.14.3 源码核对；
 升级 python-socketio 时须复核 ``_handle_reconnect`` 的形状。
 Relies on socketio's private reconnect attributes — the only available seam; re-verify on upgrades.
@@ -31,11 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from types import FrameType
 from typing import Any, cast
 
 from socketio.exceptions import ConnectionError as SioConnectionError
@@ -54,9 +52,9 @@ _ABORT_POLL_INTERVAL = 0.05
 #: Upper bound for the abort wait; on expiry we warn and return (intent already cleared, abort flag still set).
 _ABORT_WAIT_TIMEOUT = 10.0
 
-#: 上游重连循环所在模块前缀（栈兜底只认这些模块里的 ``_handle_reconnect`` 帧）/
-#: Modules whose ``_handle_reconnect`` frame counts as a reconnect attempt (stack fallback).
-_RECONNECT_LOOP_MODULES = ("socketio.", "engineio.")
+#: 传输层异常族的顶层包（catch-all 规整的 **allow-list**；其余异常原样抛出，避免把编程错误吞成无限重试）。
+#: Top-level packages of transient transport exceptions allowed to be normalized by the catch-all.
+_TRANSPORT_ERROR_MODULES = frozenset({"httpx", "httpcore", "requests", "urllib3", "aiohttp"})
 
 _logger = logging.getLogger(__name__)
 
@@ -76,37 +74,30 @@ def _reconnect_task_alive(client: Any) -> bool:
     return not done() if callable(done) else False
 
 
-def _stack_has_reconnect_frame() -> bool:
-    """当前调用栈里是否有上游 ``_handle_reconnect`` 帧（#316 竞态兜底）。
+def _in_reconnecting_clients(client: Any) -> bool:
+    """当前客户端是否在上游的**重连中列表**里（``_reconnect_task`` 赋值竞态窗口的可靠信号）。
 
-    上游在 ``start_background_task(...)`` **之后**才把线程/任务赋给 ``_reconnect_task``；sync 侧
-    ``start()`` 立即起跑，而首拍延迟含随机量（``delay += 0.5*(2r-1)`` 可为负）⇒ 重连线程可能**在赋值前**
-    就进入 ``connect()``。此时任务身份判据失效（``_reconnect_task is None``），用调用栈兜底。只在
-    ``_reconnect_task`` 为空的路径上调用（首连 / 宿主手工连接），开销可忽略。
+    上游 ``_handle_reconnect`` 进入循环时把自身 append 到 ``socketio.base_client.reconnecting_clients``
+    （首拍 ``connect()`` 之前；5.13 / 5.14.3 / 5.17 一致），结束/放弃时 remove。上游在
+    ``start_background_task(...)`` **之后**才赋值 ``_reconnect_task``，sync 线程可能因随机负延迟在赋值前
+    进入 ``connect()``；此列表按**对象身份**判定，覆盖该窗口。只用于 ``_reconnect_task`` 为 None 的兜底。
     """
-    frame: FrameType | None = sys._getframe(1)
-    depth = 0
-    while frame is not None and depth < 32:
-        if frame.f_code.co_name == "_handle_reconnect":
-            # 只认上游模块内的同名帧：宿主/框架里同名的包装函数不得被误判为「重连尝试」。
-            module = frame.f_globals.get("__name__", "")
-            if module.startswith(_RECONNECT_LOOP_MODULES):
-                return True
-        frame = frame.f_back
-        depth += 1
-    return False
+    from socketio import base_client
+
+    return any(client is c for c in base_client.reconnecting_clients)
 
 
 def in_reconnect_loop(client: Any) -> bool:
     """当前调用是否**来自**上游重连循环本身（``connect()`` 覆写据此区分首连与重连尝试）。
 
     判据是「当前 task / 线程就是 ``_reconnect_task``」——比 ``retry=False`` 精确（调用方也可能显式传它）。
-    ``_reconnect_task`` 尚未赋值（sync 侧启动竞态）时退回调用栈判据，见 :func:`_stack_has_reconnect_frame`。
-    / True when the current task/thread *is* socketio's reconnect task (stack fallback pre-assignment).
+    ``_reconnect_task`` 尚未赋值（sync 侧启动竞态）时退回上游 ``reconnecting_clients`` 列表，见
+    :func:`_in_reconnecting_clients`。
+    / True when the current task/thread *is* socketio's reconnect task (list fallback pre-assignment).
     """
     task = getattr(client, "_reconnect_task", None)
     if task is None:
-        return _stack_has_reconnect_frame()
+        return _in_reconnecting_clients(client)
     if isinstance(task, threading.Thread):
         return task is threading.current_thread()
     try:
@@ -213,6 +204,34 @@ def abort_reconnect_on_version_error(client: Any, logger: logging.Logger, detail
         f" / auto-reconnect rejected with 4008; reconnection stopped",
     )
     return cast(BaseException, SioConnectionError(f"protocol version incompatible (4008): {detail}"))
+
+
+def is_transient_transport_error(exc: BaseException) -> bool:
+    """是否**传输层**异常族（可安全视为「本次尝试失败、可重试」）/ Transient transport error check.
+
+    以 ``OSError`` / ``TimeoutError``（含 ``socket.timeout`` / 内建 ``ConnectionError``）为基，外加常见 HTTP
+    客户端库异常（按 ``type(exc).__module__`` 的顶层包判定）。**故意**不放行 ``TypeError`` /
+    ``AttributeError`` / 任意自定义异常——那会把编程错误（如上游签名变化）吞成无限静默重试。
+    """
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    return (type(exc).__module__ or "").split(".", 1)[0] in _TRANSPORT_ERROR_MODULES
+
+
+def normalize_loop_external_error(
+    client: Any, exc: BaseException, logger: logging.Logger,
+) -> BaseException | None:
+    """``connect()`` 覆写的 catch-all 分支：**仅重连循环内的传输层异常** → 可重试 ``ConnectionError``。
+
+    返回 ``None`` ⇒ 调用方原样 ``raise``：首连 / 宿主手工连接（异常可见性契约不变），或**非传输族**
+    编程错误（让 traceback 逃出、线程/任务带栈死亡——可见优于无限静默重试）。
+    """
+    if not in_reconnect_loop(client):
+        return None
+    if not is_transient_transport_error(exc):
+        return None
+    logger.warning("重连尝试失败（传输层异常，按可重试处理）: %s", type(exc).__name__)
+    return cast(BaseException, SioConnectionError(f"{type(exc).__name__}: {exc}"))
 
 
 def translate_reconnect_attempt_error(client: Any, exc: BaseException, logger: logging.Logger) -> BaseException | None:
