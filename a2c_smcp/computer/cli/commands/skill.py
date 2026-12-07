@@ -24,7 +24,7 @@ from typing import Any
 from rich.markup import escape
 
 from a2c_smcp.computer.cli.commands import flag_value, print_unknown_subcommand
-from a2c_smcp.computer.cli.utils import console
+from a2c_smcp.computer.cli.utils import console, display_text
 from a2c_smcp.computer.skills.home import SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER
 from a2c_smcp.computer.skills.registry import SkillRegistry
 
@@ -41,7 +41,7 @@ def skill_list(registry: SkillRegistry, *, source: str | None = None, json_outpu
     """跨源列出当前可见 SKILL（name / source / enabled / orphan），``source`` ∈ {mp,mcp,user} 过滤 / List skills。"""
     want = _SOURCE_ALIAS.get(source) if source else None
     if source and want is None:
-        console.print(f"[yellow]unknown --source {source!r} (expected mp|mcp|user)[/yellow]")
+        console.print(f"[yellow]unknown --source {escape(repr(source))} (expected mp|mcp|user)[/yellow]")
         return 1
 
     rows: list[dict[str, Any]] = []
@@ -62,9 +62,11 @@ def skill_list(registry: SkillRegistry, *, source: str | None = None, json_outpu
 
     table = Table(title="Skills", header_style="bold magenta")
     for col in ("Name", "Source", "Enabled", "Orphan"):
-        table.add_column(col)
+        table.add_column(col)  # markup-safe: 列名为固定字面量元组
     for r in rows:
-        table.add_row(str(r["name"]), r["source"], "✓" if r["enabled"] else "—", "⚠" if r["orphan"] else "—")
+        table.add_row(
+            display_text(r["name"]), display_text(r["source"]), "✓" if r["enabled"] else "—", "⚠" if r["orphan"] else "—"
+        )
     console.print(table)
     return 0
 
@@ -90,12 +92,13 @@ def skill_info(registry: SkillRegistry, name: str, *, json_output: bool = False)
         return 0
     from rich.table import Table
 
-    table = Table(title=f"Skill · {name}", show_header=False)
+    table = Table(title=f"Skill · {display_text(name)}", show_header=False)
     table.add_column("Field", style="bold cyan")
     table.add_column("Value")
     for key in ("source", "version", "description", "path", "license", "compatibility", "enabled", "orphan"):
         if key in found:
-            table.add_row(key, str(found[key]))
+            # `key` 是上面的固定字段元组；`found[key]` 来自 SKILL frontmatter（外部内容）。
+            table.add_row(key, display_text(found[key]))  # markup-safe: key 为固定字段名元组
     console.print(table)
     return 0
 

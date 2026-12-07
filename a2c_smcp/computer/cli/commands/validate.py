@@ -56,6 +56,7 @@ def _render_human(result: ValidationResult) -> None:
     """rich 人类可读输出：逐条 ``file:location — message`` + 汇总 / Human-readable rendering with summary."""
     mode = _MODE_LABEL.get(result.mode or "", "unknown")
     console.print(
+        # markup-safe: mode 取自本模块固定映射 _MODE_LABEL（含 "unknown" 兜底）
         f"[bold]Validating {mode}[/bold] at {escape(sanitize_path_for_diagnostics(str(result.root)))}"
     )
     for issue in result.issues:
@@ -63,12 +64,12 @@ def _render_human(result: ValidationResult) -> None:
         marker, color = ("✗", "red") if issue.severity == "error" else ("⚠", "yellow")
         # where / message 经 ``escape``：pydantic 诊断含 ``[type=missing, ...]`` 等方括号段，裸拼会被 rich
         # 当样式标签吞掉；``\\[code]`` 同理转义代码段。/ Escape rich markup in literal text.
+        # markup-safe: color / marker 为上行的字面量二选一；issue.code 为 validator 的 CODE_* 常量
         console.print(f"[{color}]{marker} {escape(where)}[/{color}] \\[{issue.code}] {escape(issue.message)}")
-    n_err, n_warn = len(result.errors), len(result.warnings)
     if result.valid:
-        console.print(f"[green]✓ valid — {len(result.checked)} file(s) checked, {n_warn} warning(s)[/green]")
+        console.print(f"[green]✓ valid — {len(result.checked)} file(s) checked, {len(result.warnings)} warning(s)[/green]")
     else:
-        console.print(f"[red]✗ invalid — {n_err} error(s), {n_warn} warning(s)[/red]")
+        console.print(f"[red]✗ invalid — {len(result.errors)} error(s), {len(result.warnings)} warning(s)[/red]")
 
 
 def _render_json(result: ValidationResult) -> dict[str, Any]:

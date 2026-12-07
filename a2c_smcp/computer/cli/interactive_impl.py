@@ -37,7 +37,15 @@ from a2c_smcp.computer.cli.resolve import (
     collect_candidates,
     resolve_target,
 )
-from a2c_smcp.computer.cli.utils import console, parse_kv_pairs, print_mcp_config, print_status, print_tools
+from a2c_smcp.computer.cli.utils import (
+    console,
+    display_exception,
+    display_text,
+    parse_kv_pairs,
+    print_mcp_config,
+    print_status,
+    print_tools,
+)
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.mcp_clients.model import MCPServerInput as MCPServerInputModel
 from a2c_smcp.smcp import SMCP_NAMESPACE
@@ -45,7 +53,6 @@ from a2c_smcp.smcp import MCPServerConfig as SMCPServerConfigDict
 from a2c_smcp.smcp import MCPServerInput as SMCPServerInputDict
 from a2c_smcp.smcp import ToolCallReq as SMCPToolCallReq
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
-from a2c_smcp.utils.diagnostics import exception_text
 
 
 def _print_degraded(message: str, exc: BaseException, *, style: str = "yellow") -> None:
@@ -55,7 +62,8 @@ def _print_degraded(message: str, exc: BaseException, *, style: str = "yellow") 
     ``main``（无外层捕获）令 CLI 直接 traceback 退出，把「降级不阻断」变成「崩溃」。
     Notice text (including the exception) is escaped so the fallback itself can never raise.
     """
-    console.print(f"[{style}]{escape(message)}: {escape(exception_text(exc))}[/{style}]")
+    # markup-safe: style 由调用方在固定集合内选取（red / yellow），不是外部文本
+    console.print(f"[{style}]{escape(message)}: {display_exception(exc)}[/{style}]")
 
 
 # 定义上下文管理器类型
@@ -84,14 +92,19 @@ def _resolve_or_report(comp: Computer, token: str, *, settings_flag_path: Path |
     except AmbiguousTargetError as e:
         # §5.1-3：列出每个候选的 bundle_id + display name + 归属（只列 bundle_id 用户分不清哪个是自己的）。
         console.print(
-            f"[yellow]⚠ 有 {len(e.candidates)} 个 server 叫 '{token}' / {len(e.candidates)} servers named '{token}':[/yellow]",
+            f"[yellow]⚠ 有 {len(e.candidates)} 个 server 叫 '{display_text(token)}' / {len(e.candidates)} servers named "
+            f"'{display_text(token)}':[/yellow]",
         )
-        width = max(len(c.bundle_id) for c in e.candidates)
+        # 宽度按**转义后**的长度算：bundle_id 含 `[` / 控制字符时 display_text 会加长，按原长补齐会错位。
+        width = max(len(display_text(c.bundle_id)) for c in e.candidates)
         for cand in sorted(e.candidates, key=lambda c: c.bundle_id):
-            console.print(f"[yellow]   {cand.bundle_id:<{width}}  {cand.name}  ({cand.attribution})[/yellow]")
+            console.print(
+                f"[yellow]   {display_text(cand.bundle_id):<{width}}  {display_text(cand.name)}  "
+                f"({display_text(cand.attribution)})[/yellow]"
+            )
         console.print("[yellow]请用 bundle_id 重试 / Retry with a bundle_id[/yellow]")
     except TargetNotFoundError:
-        console.print(f"[red]❌ 未找到服务器 '{token}' / Server '{token}' not found[/red]")
+        console.print(f"[red]❌ 未找到服务器 '{display_text(token)}' / Server '{display_text(token)}' not found[/red]")
     return None
 
 
@@ -103,7 +116,7 @@ def _repl_failure_line(exc: BaseException) -> str:
     ``try`` 之外）——pydantic ``ValidationError`` 会回显整个 payload（env / options 值）。``escape`` 防 Rich
     ``MarkupError``（pydantic ``loc`` 可携带用户可控 key，如 ``env.X[/red]``）。
     """
-    return f"[red]执行失败 / Failed: {escape(exception_text(exc))}[/red]"
+    return f"[red]执行失败 / Failed: {display_exception(exc)}[/red]"
 
 
 def _resolve_lifecycle_target(comp: Computer, token: str, *, verb: str, settings_flag_path: Path | None) -> str | None:
@@ -130,10 +143,14 @@ def _resolve_lifecycle_target(comp: Computer, token: str, *, verb: str, settings
     if mounted:
         return bundle_id
     if verb == "stop":
-        console.print(f"[yellow]⚠ 服务器 '{token}' 尚未挂载，无需停止 / Server '{token}' not mounted; nothing to stop[/yellow]")
+        console.print(
+            f"[yellow]⚠ 服务器 '{display_text(token)}' 尚未挂载，无需停止 / Server '{display_text(token)}' not mounted; "
+            "nothing to stop[/yellow]"
+        )
     else:
         console.print(
-            f"[yellow]⚠ 服务器 '{token}' 已声明但未挂载 / Server '{token}' declared but not mounted[/yellow]",
+            f"[yellow]⚠ 服务器 '{display_text(token)}' 已声明但未挂载 / Server '{display_text(token)}' declared but not mounted"
+            "[/yellow]",
         )
         console.print("[yellow]  提示：它可能在 mcp.json 里但本次启动未过批准门 / it may be pending the approval gate[/yellow]")
     return None
@@ -212,21 +229,25 @@ async def _rename_via_reconnect(
     """
     # 步号恒定 1-4（即便无旧房可退也占位）：跳号会让用户以为流程出错。
     # Fixed 1-4 numbering — a skipped step would read as a bug.
-    console.print(f"[dim]  1/4 离开 {smcp_client.office_id if _client_in_office(smcp_client) else '（未在房间，跳过）'}[/dim]")
+    console.print(
+        f"[dim]  1/4 离开 {display_text(smcp_client.office_id) if _client_in_office(smcp_client) else '（未在房间，跳过）'}[/dim]"
+    )
     if _client_in_office(smcp_client):
         try:
             await smcp_client.leave_office(smcp_client.office_id)
         except Exception as e:  # noqa: BLE001 - 通知性步骤：最终状态由 disconnect 决定，故降级为告警
-            console.print(f"[yellow]  ⚠ 离开旧房失败（不影响改名）/ leave_office failed: {e}[/yellow]")
+            console.print(
+                f"[yellow]  ⚠ 离开旧房失败（不影响改名）/ leave_office failed: {display_exception(e)}[/yellow]"
+            )
 
     old_name = comp.name
     console.print("[dim]  2/4 断开当前连接[/dim]")
     try:
         await smcp_client.disconnect()
     except Exception as e:  # noqa: BLE001 - 断开失败不应阻止后续重连尝试（旧连接无论如何都要弃用）
-        console.print(f"[yellow]  ⚠ 断开失败（继续重连）/ disconnect failed: {e}[/yellow]")
+        console.print(f"[yellow]  ⚠ 断开失败（继续重连）/ disconnect failed: {display_exception(e)}[/yellow]")
 
-    console.print(f"[dim]  3/4 以新名 {new_name} 重连[/dim]")
+    console.print(f"[dim]  3/4 以新名 {display_text(new_name)} 重连[/dim]")
     comp.name = new_name
     try:
         # 构造与建连同处一个 `except`：构造器抛错（防御面）也必须回滚名字，否则「第 3 步失败 ⇒
@@ -242,13 +263,13 @@ async def _rename_via_reconnect(
         comp.name = old_name  # 改名未生效 ⇒ 名字回到连接时的值，与「未改名」状态一致
         raise
 
-    console.print(f"[dim]  4/4 加入 {office_id}（{new_name}）[/dim]")
+    console.print(f"[dim]  4/4 加入 {display_text(office_id)}（{display_text(new_name)}）[/dim]")
     try:
         await new_client.join_office(office_id)
     except Exception as e:
         # 连接已建成 ⇒ 保留它（见 docstring 的相位说明）。comp.name 保持 new_name：那条连接日后若
         # 经 #203 自动重放，用的就是 ``computer.name``，故名字须与「服务端可能落定的身份」一致。
-        console.print(f"[red]加入房间失败 / Failed to join office: {e}[/red]")
+        console.print(f"[red]加入房间失败 / Failed to join office: {display_exception(e)}[/red]")
         return new_client, False
     return new_client, True
 
@@ -363,7 +384,7 @@ async def interactive_loop(
     try:
         await plugin_cmd.run_governance_remount(comp, settings_flag_path=settings_flag_path)
     except Exception as e:  # pragma: no cover - 重挂失败不阻断进入 REPL
-        console.print(f"[yellow]⚠ 治理重挂失败 / governance remount failed: {escape(exception_text(e))}[/yellow]")
+        console.print(f"[yellow]⚠ 治理重挂失败 / governance remount failed: {display_exception(e)}[/yellow]")
 
     while True:
         try:
@@ -423,7 +444,7 @@ async def interactive_loop(
                     # 直接以 JSON 输出，便于上层消费 / print as JSON for easy consumption
                     console.print_json(data=desktops)
                 except Exception as e:
-                    console.print(f"[red]获取桌面失败 / Failed to get desktop: {e}[/red]")
+                    console.print(f"[red]获取桌面失败 / Failed to get desktop: {display_exception(e)}[/red]")
 
             elif cmd == "server" and len(parts) >= 2:
                 sub = parts[1].lower()
@@ -440,7 +461,7 @@ async def interactive_loop(
                         if smcp_client:
                             await smcp_client.emit_update_config()
                     except Exception as e:
-                        console.print(f"[red]❌ 添加/更新服务器失败 / Failed to add/update server: {escape(exception_text(e))}[/red]")
+                        console.print(f"[red]❌ 添加/更新服务器失败 / Failed to add/update server: {display_exception(e)}[/red]")
                 elif sub in {"rm", "remove"}:
                     if len(parts) < 3:
                         console.print("[yellow]用法: server rm <name|bundle_id>[/yellow]")
@@ -473,26 +494,29 @@ async def interactive_loop(
                                 failed = 0
                                 for outcome in await comp.mcp_manager.astart_clients_batch(ids):
                                     if outcome.error is None:
-                                        console.print(f"[green]✅ {outcome.bundle_id} 已启动 / started[/green]")
+                                        console.print(f"[green]✅ {display_text(outcome.bundle_id)} 已启动 / started[/green]")
                                     else:
                                         failed += 1
                                         console.print(
                                             f"[red]❌ {escape(outcome.bundle_id)} 启动失败: "
-                                            f"{escape(exception_text(outcome.error))}[/red]",
+                                            f"{display_exception(outcome.error)}[/red]",
                                         )
                                 if failed == 0:
                                     console.print("[green]✅ 所有服务器启动完成 / All servers started[/green]")
                                 else:
                                     console.print(
+                                        # markup-safe: failed 为 int 计数
                                         f"[yellow]⚠️ {failed} 个服务器启动失败 / {failed} server(s) failed to start[/yellow]"
                                     )
                         else:
                             bundle_id = _resolve_lifecycle_target(comp, target, verb="start", settings_flag_path=settings_flag_path)
                             if bundle_id is not None:
                                 await comp.mcp_manager.astart_client(bundle_id)
-                                console.print(f"[green]✅ 服务器 '{target}' 启动完成 / Server '{target}' started[/green]")
+                                console.print(
+                                    f"[green]✅ 服务器 '{display_text(target)}' 启动完成 / Server '{display_text(target)}' started[/green]"
+                                )
                     except Exception as e:
-                        console.print(f"[red]❌ 启动服务器失败 / Failed to start server: {escape(exception_text(e))}[/red]")
+                        console.print(f"[red]❌ 启动服务器失败 / Failed to start server: {display_exception(e)}[/red]")
 
             elif cmd == "stop" and len(parts) >= 2:
                 target = parts[1]
@@ -510,9 +534,11 @@ async def interactive_loop(
                             bundle_id = _resolve_lifecycle_target(comp, target, verb="stop", settings_flag_path=settings_flag_path)
                             if bundle_id is not None:
                                 await comp.mcp_manager.astop_client(bundle_id)
-                                console.print(f"[green]✅ 服务器 '{target}' 停止完成 / Server '{target}' stopped[/green]")
+                                console.print(
+                                    f"[green]✅ 服务器 '{display_text(target)}' 停止完成 / Server '{display_text(target)}' stopped[/green]"
+                                )
                     except Exception as e:
-                        console.print(f"[red]❌ 停止服务器失败 / Failed to stop server: {e}[/red]")
+                        console.print(f"[red]❌ 停止服务器失败 / Failed to stop server: {display_exception(e)}[/red]")
 
             elif cmd == "inputs" and len(parts) >= 2:
                 sub = parts[1].lower()
@@ -607,7 +633,7 @@ async def interactive_loop(
                                     try:
                                         console.print_json(data=val)
                                     except Exception:
-                                        console.print(repr(val))
+                                        console.print(escape(repr(val)))
                         elif vsub == "set":
                             if len(parts) < 4:
                                 console.print("[yellow]用法: inputs value set <id> [<json|text>][/yellow]")
@@ -626,17 +652,20 @@ async def interactive_loop(
 
                                     if isinstance(input_def, MCPServerCommandInput):
                                         console.print(
-                                            f"[yellow]Input '{target_id}' 是 command 类型，不支持 default 值 / is command type, "
+                                            f"[yellow]Input '{display_text(target_id)}' 是 command 类型，不支持 default 值 / "
+                                            "is command type, "
                                             f"no default support[/yellow]"
                                         )
                                         console.print("[dim]用法: inputs value set <id> <json|text>[/dim]")
                                         continue
                                     if input_def.default is None:
-                                        console.print(f"[yellow]Input '{target_id}' 没有 default 值 / has no default value[/yellow]")
+                                        console.print(
+                                            f"[yellow]Input '{display_text(target_id)}' 没有 default 值 / has no default value[/yellow]"
+                                        )
                                         console.print("[dim]用法: inputs value set <id> <json|text>[/dim]")
                                         continue
                                     data = input_def.default
-                                    console.print(f"[dim]使用 default 值 / Using default value: {repr(data)}[/dim]")
+                                    console.print(f"[dim]使用 default 值 / Using default value: {escape(repr(data))}[/dim]")
                                 else:
                                     payload = raw.split(" ", 4)[4]
                                     try:
@@ -690,7 +719,7 @@ async def interactive_loop(
                             auth = parse_kv_pairs(auth_str)
                             headers = parse_kv_pairs(headers_str)
                         except Exception as e:
-                            console.print(f"[red]参数解析失败 / Parse error: {e}[/red]")
+                            console.print(f"[red]参数解析失败 / Parse error: {display_exception(e)}[/red]")
                             continue
 
                         if smcp_client is not None:
@@ -702,7 +731,9 @@ async def interactive_loop(
                             try:
                                 await smcp_client.disconnect()
                             except Exception as e:  # noqa: BLE001 - 旧连接无论如何都要弃用
-                                console.print(f"[yellow]⚠ 旧连接拆除失败（继续新建）/ old client teardown failed: {e}[/yellow]")
+                                console.print(
+                                    f"[yellow]⚠ 旧连接拆除失败（继续新建）/ old client teardown failed: {display_exception(e)}[/yellow]"
+                                )
                             smcp_client = None
                             connection = None
                             attempted_name = None
@@ -732,9 +763,9 @@ async def interactive_loop(
                         try:
                             joined = await _join_office(parts[2], parts[3])
                         except RuntimeError as e:
-                            console.print(f"[red]{e}[/red]")
+                            console.print(f"[red]{display_exception(e)}[/red]")
                         except Exception as e:
-                            console.print(f"[red]加入房间失败 / Failed to join office: {e}[/red]")
+                            console.print(f"[red]加入房间失败 / Failed to join office: {display_exception(e)}[/red]")
                         else:
                             if joined:
                                 console.print("[green]已加入房间 / Joined office[/green]")
@@ -831,9 +862,9 @@ async def interactive_loop(
                             # 尝试通用序列化
                             console.print_json(data=json.loads(json.dumps(result, default=lambda o: getattr(o, "__dict__", str(o)))))
                     except Exception:
-                        console.print(repr(result))
+                        console.print(escape(repr(result)))
                 except Exception as e:
-                    console.print(f"[red]❌ 工具调用失败 / Tool call failed: {e}[/red]")
+                    console.print(f"[red]❌ 工具调用失败 / Tool call failed: {display_exception(e)}[/red]")
 
             elif cmd == "history":
                 # 中文: 显示最近的调用历史。可选参数 n 指定返回条数，默认显示全部（最多10条）。
@@ -849,7 +880,7 @@ async def interactive_loop(
                     tc_items = list(history)[-n:] if n is not None and n > 0 else list(history)
                     console.print_json(data=tc_items)
                 except Exception as e:  # pragma: no cover
-                    console.print(f"[red]❌ 读取历史失败 / Failed to read history: {e}[/red]")
+                    console.print(f"[red]❌ 读取历史失败 / Failed to read history: {display_exception(e)}[/red]")
 
             elif cmd == "marketplace" and len(parts) >= 2:
                 # v0.2.1 SKILL marketplace 管理（S15，#68）；委托 commands/marketplace.py，变更后触发去抖 emit。
@@ -875,4 +906,4 @@ async def interactive_loop(
             else:
                 console.print("[yellow]未知命令 / Unknown command[/yellow]")
         except Exception as e:  # pragma: no cover
-            console.print(_repl_failure_line(e))
+            console.print(_repl_failure_line(e))  # markup-safe: helper 内部走单一出口 display_exception

@@ -37,7 +37,7 @@ from a2c_smcp.computer.cli.commands import (
     settings_axes_of,
 )
 from a2c_smcp.computer.cli.progress import clone_spinner, refresh_summary_table
-from a2c_smcp.computer.cli.utils import console, console_err
+from a2c_smcp.computer.cli.utils import console, console_err, display_exception, display_text
 from a2c_smcp.computer.settings.installer import PluginInstallError, uninstall_plugin
 from a2c_smcp.computer.settings.marketplace_migration import (
     ACTION_RENAME,
@@ -412,7 +412,8 @@ def _register_intent_only(
         _record_trust(final_name, env)
     except (SettingsFileCorruptError, OSError) as e:
         console_err.print(
-            f"[yellow]! marketplace {escape(redacted)} is registered but its trust entry could not be persisted: {escape(str(e))}[/yellow]"
+            f"[yellow]! marketplace {escape(redacted)} is registered but its trust entry could not be persisted: "
+            f"{display_exception(e)}[/yellow]"
         )
     if json_output:
         console.print_json(
@@ -563,7 +564,7 @@ async def marketplace_add(
         _record_trust(final_name, env)
     except (SettingsFileCorruptError, OSError) as e:
         console_err.print(
-            f"[yellow]! added {escape(final_name)!r} but failed to persist its trust entry: {escape(str(e))}[/yellow]"
+            f"[yellow]! added {escape(repr(final_name))} but failed to persist its trust entry: {display_exception(e)}[/yellow]"
         )
 
     try:
@@ -641,7 +642,7 @@ def marketplace_list(home: Path, env: Mapping[str, str] | None, *, json_output: 
         return EXIT_OK
     table = Table(title="Marketplaces", header_style="bold magenta")
     for col in ("Name", "URL", "Trusted", "Auto-update", "Last updated", "Commit"):
-        table.add_column(col)
+        table.add_column(col)  # markup-safe: 列名为固定字面量元组
     for nm, rec in mps.items():
         url = _display_source_url(rec) or ""
         # 手编账本可把 `commitSha` 写成非 str → 先 `str()` 再截断（旧实现 `sha[:10]` 会 TypeError）。
@@ -727,8 +728,8 @@ def marketplace_info(home: Path, env: Mapping[str, str] | None, name: str, *, js
             value = "<invalid>"
         # 缺失字段留空（与 docstring / JSON null 语义一致），不渲染字面 "None"（#261 复审 🟡）。
         # 值可能来自**手编**账本（或 URL path）→ rich 单元格必须 escape（#260 七审 🔴1）。
-        table.add_row(k, "" if value is None else escape(str(value)))
-    table.add_row("installedPlugins", ", ".join(escape(_redact_pid(pid)) for pid in plugins) if plugins else "—")
+        table.add_row(k, "" if value is None else display_text(value))  # markup-safe: k 取自上方固定字段名元组
+    table.add_row("installedPlugins", display_text(", ".join(_redact_pid(pid) for pid in plugins)) if plugins else "—")
     console.print(table)
     return EXIT_OK
 
@@ -806,21 +807,21 @@ def _render_migration(plan: MigrationPlan, *, applied: bool) -> None:
         title = "Marketplace name migration (applied)"
     else:
         title = "Marketplace name migration plan (dry run; run with --apply to execute)"
-    table = Table(title=title, header_style="bold magenta")
+    table = Table(title=title, header_style="bold magenta")  # markup-safe: title 为上方三分支固定文案
     for column in ("Old", "New", "Action", "Plugins", "Trust", "Blocked", "Inputs", "Catalog", "Follow-ups"):
-        table.add_column(column)
+        table.add_column(column)  # markup-safe: 列名为固定字面量元组
     for item in plan.items:
         actions = _display_actions(item)
         table.add_row(
             escape(redact_ledger_key(item.old)),
             escape(redact_ledger_key(item.new)) if item.new else "—",
             escape(item.action + (f" ({item.reason})" if item.reason else "")),
-            str(actions.get("installedPlugins", "—")),
-            str(actions.get("trustedMarketplaces", "—")),
-            str(actions.get("blockedMarketplaces", "—")),
-            str(actions.get("inputValues", "—")),
-            str(actions.get("catalog", "—")),
-            str(len(item.follow_ups)),
+            escape(str(actions.get("installedPlugins", "—"))),
+            escape(str(actions.get("trustedMarketplaces", "—"))),
+            escape(str(actions.get("blockedMarketplaces", "—"))),
+            escape(str(actions.get("inputValues", "—"))),
+            escape(str(actions.get("catalog", "—"))),
+            escape(str(len(item.follow_ups))),
         )
     console.print(table)
     if plan.conflicts:
@@ -934,7 +935,9 @@ async def marketplace_remove(
                     uninstalled.append(pid)
             except PluginInstallError as e:
                 failed.append(pid)
-                console_err.print(f"[yellow]! failed to uninstall {pid!r}: {e}[/yellow]")
+                console_err.print(
+                    f"[yellow]! failed to uninstall {escape(repr(pid))}: {display_exception(e)}[/yellow]"
+                )
 
     pruned = prune_marketplaces([name], registry, home, env=env)
     if name not in pruned:
@@ -948,7 +951,9 @@ async def marketplace_remove(
     try:
         _revoke_trust(name, env)
     except SettingsFileCorruptError as e:
-        console_err.print(f"[yellow]! removed {name!r} but failed to revoke its trust entry: {e}[/yellow]")
+        console_err.print(
+            f"[yellow]! removed {escape(repr(name))} but failed to revoke its trust entry: {display_exception(e)}[/yellow]"
+        )
     if failed:
         # 部分失败必须可感（退出码 1）：脚本无法从 stderr 的 WARN 判断成败。
         return _err(
@@ -1007,10 +1012,11 @@ async def marketplace_refresh(
     if json_output:
         console.print_json(data=rows)
         return exit_code
-    console.print(refresh_summary_table(rows))
+    console.print(refresh_summary_table(rows))  # markup-safe: 返回 Table 对象，单元格在 progress.py 内已逐格 display_text
     updated = sum(1 for r in rows if r["status"] == "updated")
     failed = sum(1 for r in rows if r["status"] == "missing")
     rejected = sum(1 for r in rows if r["status"] == "validation")
+    # markup-safe: 全为 int 计数
     console.print(f"[dim]{len(rows)} marketplace(s) · {updated} updated · {failed} failed · {rejected} validation[/dim]")
     return exit_code
 

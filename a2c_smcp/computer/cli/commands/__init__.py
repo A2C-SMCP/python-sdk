@@ -251,9 +251,9 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
     **#304 item 1：``enabledPlugins`` 的 map key 同样在此脱敏**（非法键与值非 bool 两处错误共用
     ``enabledPlugins.<key>`` 形状）——**整值**当单一不可信名字过同一名字漏斗（用户 2026-11-23 裁决：
     不拆分、不改「含 ``:`` 即遮」）；干净非法键（``Bad_Name@mp`` / ``alice@corp@mp``）仍逐字可读。
-    其余非 marketplace 子树仍原样保留（不扩面）。``escape()`` 不在此层做：**每个 sink 自己在打印处转义**
-    （``plugin.py`` 的 ``run_mcp_approval`` 与 ``settings.py`` 的 ``_emit_errors`` 均已转义），避免双重转义
-    ——新增 sink 必须自带 ``escape()``。
+    其余非 marketplace 子树仍原样保留（不扩面）。
+    **``escape()`` 也不在此层做**：本函数只负责「脱敏 + 拼行」，呈现统一交给
+    :func:`emit_settings_errors`（#310 单一出口），避免双重转义——新增 sink 请调它，不要自己再写循环。
     Marketplace declaration errors are redacted here, mirroring rust's ``format_settings_errors``;
     untrusted ``enabledPlugins`` map keys go through the same name funnel (#304 item 1).
     """
@@ -271,6 +271,28 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
         field = sanitize_prefixed_name_field(field, prefixes=(FIELD_ENABLED_PLUGINS,))
         lines.append(f"⚠ settings.json[{e.scope.value}]: {field} — {reason}")
     return lines
+
+
+def emit_settings_errors(errors: Sequence[SettingsValidationError], *, stream: Any) -> None:
+    """
+    settings 校验错误的**展示单一出口**（#310）：脱敏在 :func:`format_settings_errors`，转义在此。
+
+    此前 ``settings.py::_emit_errors`` 与 ``plugin.py::run_mcp_approval`` 各写一遍「循环 + escape」，
+    两处必然漂移（一处改漏就重现 #295 的 ``MarkupError``）。现在两者共用本函数，区别只剩 ``stream``：
+
+    - ``settings show`` / ``settings get`` → ``console_err``（stdout 恒为机读 JSON，#157）；
+    - 启动期审批门 → ``console``（保持既有 stdout 行为）。
+
+    ``stream`` 必须显式传入而不在此导入 console：本模块是每个命令模块都会 import 的包 init，把
+    ``cli.utils``（进而 ``computer.computer``）拉进模块级导入链会引入循环导入风险。
+    Single display exit for settings validation errors: redaction stays in ``format_settings_errors``,
+    escaping happens here. ``stream`` is explicit to keep this package init import-light.
+    """
+    # 函数内惰性导入 rich，与 :func:`print_unknown_subcommand` 同范式。
+    from rich.markup import escape
+
+    for line in format_settings_errors(errors):
+        stream.print(f"[yellow]{escape(line)}[/yellow]")
 
 
 def print_unknown_subcommand(kind: str, sub: str) -> None:

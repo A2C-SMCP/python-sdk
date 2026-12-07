@@ -1016,6 +1016,33 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   **percent-encoded**（`alice%3Apw%40mp`）与 **NFKC 全角**（`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态仍逐字回显。
   与 rust 的展示差异同随该单对齐。
 
+### Fixed（#310 CLI 展示面 markup 安全全量收口）
+
+- **单一安全出口**（`a2c_smcp/computer/utils/display.py`）：`display_text()` = 方向覆写/零宽/行分隔符
+  → 空格 + 控制字符 → `\xNN` 可见形式（**保留换行与制表符**，多行 tool description 不被压成一行）
+  + rich markup 转义；`display_exception()` = `exception_text` 脱敏（pydantic `input_value` / git URL
+  userinfo 不外泄）+ markup 转义。**`repr()` / `str()` 不防 markup**（`console.print(repr("[/]"))`
+  实测同样抛 `MarkupError`），CLI 里 `{pid!r}` / `{name!r}` 形态一并收口。
+- **settings 错误单一 printer**：新增 `emit_settings_errors(errors, *, stream)`，`settings show/get`
+  （stderr）与启动期审批门（stdout）共用同一出口；行构造仍由 `format_settings_errors` 负责（脱敏权威不变），
+  两处各自手写的「循环 + escape」删除。
+- **表格与输入选择器通道**：`Table.add_row` / `add_column` / `Table(title=)` 与 `Panel` 正文都按 markup
+  解析（实测 `[/]` 触发同一异常）。`print_status` / `print_tools` / `print_mcp_config` / `plugin list` /
+  `plugin info` / `skill list` 的展示值（server 名、bundle_id、namespace、office_id、账本键、安装路径等）
+  全部过安全出口；**输入选择器 `computer/inputs/cli_io.py` 的表格标题与选项标签**同样收口——其文案来自
+  `.tfrobot/mcp.json` / plugin 声明面，此前含 `[/]` 会让启动期输入渲染直接 traceback。
+- **异常回显**：CLI 里裸 `{e}`（含 `except` 块内 24 处）统一走 `display_exception(e)`；`settings edit`
+  等经 `_err` 呈现的路径只做**脱敏**（`exception_text`），避免 `_err` 内部再 escape 造成双重转义
+  （`[` 变 `\[`）。
+- **凭据不回显（#289 遗留）**：`--auth` / `--headers` 解析失败的文案改为**只报位置与形状**
+  （如「第 1 个键值对缺少 ':'」），不再回显原始片段——旧文案 `无效的键值对: <原始段>` 会把漏写 key 的
+  token 本体直接打到终端，且被上游 `{e}` 再回显一次。
+- **回归锁**：AST 守卫 `tests/unit_tests/computer/cli/test_markup_guard.py` 枚举 CLI 与输入选择器的全部
+  markup 通道（`print` / `console.log` / `add_row` / `add_column` / `Table(title=|caption=|footer=)` /
+  `Panel` / `table.title=` 赋值），安全出口**按导入来源**判定（`html.escape` 之类不算），新增裸插值即红；
+  真实 sink 用例 `test_markup_safety.py` 覆盖 `[/]` / `[red]` / 反斜杠 / ESC / NUL / 方向覆写向量、
+  账本键与多 scope 前缀，并配正负对照；`scripts/mutation_cli_markup.py` 变异矩阵 **19/19 KILLED**。
+
 ## [0.4.0] - 2026-08-25
 
 > **A2C-SMCP 协议 v0.4.0 GA 实现**。SDK 包版本 `0.4.0`，`PROTOCOL_VERSION` 同步为 `0.4.0`。
