@@ -883,28 +883,32 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 - 引用语义不变：`installedPlugins` ∪ `enabledPlugins` 键、`@<name>` 后缀匹配、true/false 均算、层并集去重；
   不新增错误码。
 
-### Fixed（#317 MCP 源 SKILL 生命周期发现，mirror rust-sdk#308）
+### Fixed（#317 MCP 源 SKILL 生命周期发现，mirror rust-sdk#308；协议 protocol#87/PR#89）
 
 - **MCP 源 `skill://` 不再只在 boot / `list_changed` 发现**：`start`/`restart`/首次连接提交即触发
-  scoped 物化（provider 无需发 `list_changed`）；`client:get_skills` 首次调用对未覆盖来源做**有界**
-  惰性发现（15s，超时/失败返回当前 registry，不把 wire 请求打成硬错误）。
-- **孤儿语义**：`stop`/`remove`/keepalive 死亡（client 收敛 `error`）按**精确**
-  `source == "mcp:<bundle_id>"` 标孤儿（不删条目，`get_skills` 排除）；重连/restart 自动恢复。
-  并发替代 client 仍健康时不误标。
-- **枚举失败保留**：per-source 枚举区分 `OK` / `UNSUPPORTED_CAPABILITY`（权威空集）/
-  `CLIENT_UNAVAILABLE` / `ENUMERATION_ERROR`（含超时与翻页上限，丢弃 partial pairs）；失败来源**保留**
-  既有活跃集合，不再被当成权威空集批量误标孤儿。单技能物化失败同样保留旧 ref。
+  scoped 物化（provider 无需发 `list_changed`）；`client:get_skills` 对「已连接但尚未枚举」的 source
+  做**有界**惰性发现（15s；超时返回当前活跃集合、不清空既有 refs，并在该轮完成后补发
+  `server:update_skills`）。只覆盖已连接 source，不启动未连接 server。
+- **移除 ≠ 孤儿（skill.md §5 最终语义）**：
+  - **移除**：只有「该 source **成功完成的全量列表**」中缺席的技能 → `unregister`（含已孤儿条目）；
+    重连不恢复，必须重新出现在成功列表才重装。磁盘包保留（物理清理由 SDK 策略）。
+  - **孤儿**：仅**确认断开**（显式 stop / keepalive-transport 关闭 / remove 停摘段）→ `mark_orphan`
+    （不删）；`get_skills` 排除。**去抖窗口 = 0ms（确认断开即标记，文档化）**；重连（restart /
+    stop→start / 重建 transport）成功枚举且仍声明 → 恢复。
+  - **能力缺失**（未声明 `resources`）与**枚举失败**（RPC 错误 / 超时 / 翻页上限）均**不是成功列表**
+    → 保留既有 refs，不移除、不孤儿，`get_skill` 仍成功；仅 SDK-local 诊断。
+  - 删除「未出现在枚举快照的来源 → 孤儿」兜底：未枚举来源不构成移除/孤儿依据。
+- **通知**：移除/变更 → 轮末 `mark_dirty`（既有 300ms debouncer）→ `server:update_skills`；
+  **eager 首装成功**无条件通知（即使集合未变）；**lazy 超时**的完成轮无论是否变化均补发。
 - **并发/代际**：刷新单飞 + per-source `(client, generation)` 守卫；失配丢弃 staging 结果，stop/restart
-  后不复活旧来源；registry 修订号只在真实变化时发 `server:update_skills`。惰性 `get_skills` 对**同一
-  client 已枚举失败**的来源退避（不再每次调用都吃满 15s），lifecycle/通知触发的后台轮次仍会重试。
-  全量轮保留安全兜底：active ref 的来源不在本轮活跃快照（无 client）且无枚举失败记录 → 标孤儿。
+  后不复活旧来源。惰性 `get_skills` 对同一 client 已枚举失败的来源冷却 30s（不每次吃满 15s）；
+  lifecycle/通知触发的后台轮次仍会重试。单技能物化失败经 `failed_uris` 保留旧 ref。
 - **前置修复**：`astart` 对在册但不可用的 client 不再假成功早退（出册后重新 spawn）；
   per-bundle stop epoch 拒绝 stop 后 detached OAuth 的 late commit；mcp 源物化改为**临时目录 + 原子
-  换入**，失败不破坏既有包（验收「不出现损坏文件」），并在下次刷新时自愈两段 rename 的崩溃残留
-  （`.old-*` → final）。
+  换入**，失败不破坏既有包，并在下次刷新时自愈两段 rename 的崩溃残留（`.old-*` → final）。
 - **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁不做（单写者假设；
   registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果
-  （`SkillRefreshResult`）留待后续（B）。
+  （`SkillRefreshResult`）留待后续（B）。若未来新增 MCP 传输层自动重连，再评估孤儿去抖窗口。
 - **已知上游限制**：Python `mcp` stdio reader 在 EOF 时正常返回、不会取消 host task，故真实子进程
   被杀后 keep-alive 不会被动收敛；测试以真实状态机迁移 `aerror()` 覆盖孤儿链路。
 

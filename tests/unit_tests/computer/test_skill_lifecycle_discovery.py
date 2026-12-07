@@ -167,7 +167,10 @@ async def test_started_triggers_scoped_discovery_and_notifies_after_registry(
 
 
 @pytest.mark.asyncio
-async def test_started_without_change_does_not_notify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_eager_start_notifies_even_without_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """skill.md §5：连接后 eager 成功枚举 MUST 发 server:update_skills（即使集合未变）。"""
     comp = _computer(tmp_path)
     mgr = _DetailedManager()
     res = _mounted("skill://a/demo", tmp_path / "src-a")
@@ -180,13 +183,13 @@ async def test_started_without_change_does_not_notify(tmp_path: Path, monkeypatc
     first_revision = comp.skill_registry.revision
     notified.clear()
 
-    # 同一内容再触发（如幂等 start 的重复通知）→ update 无变化 → 不产生通知
+    # 同内容、新 client（重连）→ registry 无变化，但 eager 首装仍须通知
     mgr.set_source("a", pairs=[("a", res)], token=(object(), 2))
     comp._on_mcp_client_lifecycle("a", "started")
     await _settle(comp)
 
     assert comp.skill_registry.revision == first_revision
-    assert notified == [], "无真实 registry 变化不得发 update_skills"
+    assert notified, "eager 成功枚举即使集合未变也必须发 update_skills"
 
 
 # ── stopped / unavailable → 孤儿 ───────────────────────────────────────────
@@ -247,7 +250,8 @@ async def test_enumeration_error_preserves_active_set(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unsupported_capability_orphans_source(tmp_path: Path) -> None:
+async def test_unsupported_capability_retains_existing_refs(tmp_path: Path) -> None:
+    """能力缺失不是成功列表 → 保留既有 refs（不移除、不孤儿）。"""
     comp = _computer(tmp_path)
     mgr = _DetailedManager()
     res = _mounted("skill://a/demo", tmp_path / "src-a")
@@ -256,10 +260,12 @@ async def test_unsupported_capability_orphans_source(tmp_path: Path) -> None:
     comp._on_mcp_client_lifecycle("a", "started")
     await _settle(comp)
 
-    mgr.set_source("a", pairs=[], status=SkillEnumerationStatus.UNSUPPORTED_CAPABILITY, token=(object(), 1))
+    mgr.set_source(
+        "a", pairs=[], status=SkillEnumerationStatus.UNSUPPORTED_CAPABILITY, token=(object(), 1)
+    )
     await comp._restage_mcp_skills()
 
-    assert comp.skill_registry.is_orphan("mcp:a:demo"), "能力移除 = 权威空集 → 孤儿"
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "能力缺失不得移除/孤儿"
 
 
 @pytest.mark.asyncio
@@ -318,11 +324,12 @@ async def test_scoped_restage_reconciles_only_that_source(tmp_path: Path) -> Non
     await comp._restage_mcp_skills()
     assert {s["name"] for s in comp.get_skills()} == {"mcp:a:demo", "mcp:b:demo"}
 
-    # 仅 a 的 skill 消失（b 未参与本轮）→ 只孤儿 a
+    # 仅 a 的成功全量列表缺席（b 未参与本轮）→ 只**移除** a 的技能（不是孤儿）
     mgr.set_source("a", pairs=[], token=(object(), 1))
     await comp._restage_mcp_skills("a")
 
-    assert comp.skill_registry.is_orphan("mcp:a:demo")
+    assert "mcp:a:demo" not in comp.skill_registry, "成功列表缺席 → unregister（移除）"
+    assert not comp.skill_registry.is_orphan("mcp:a:demo")
     assert comp.skill_registry.resolve("mcp:b:demo") is not None
 
 
@@ -621,16 +628,123 @@ async def test_shutdown_cancels_inflight_refresh_task(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_full_restage_orphans_refs_of_sources_absent_from_snapshot(tmp_path: Path) -> None:
-    """全量兜底：active ref 的来源不在本轮枚举快照（无活跃 client）→ 孤儿（失败来源不受此兜底影响）。"""
+async def test_full_restage_does_not_touch_sources_absent_from_snapshot(tmp_path: Path) -> None:
+    """未出现在枚举快照的来源不是成功列表、也不是确认断开 → 不移除、不孤儿。"""
     comp = _computer(tmp_path)
     pkg = tmp_path / "ghostpkg"
     pkg.mkdir()
     (pkg / "SKILL.md").write_text(_SKILL_MD, encoding="utf-8")
     comp.skill_registry.register({"name": "mcp:ghost:demo", "source": "mcp:ghost", "path": str(pkg)})
 
-    mgr = _DetailedManager()  # 快照为空：ghost 无活跃 client、无枚举失败
+    mgr = _DetailedManager()  # 快照为空：ghost 无活跃 client
     comp.mcp_manager = mgr  # type: ignore[assignment]
     await comp._restage_mcp_skills()
 
-    assert comp.skill_registry.is_orphan("mcp:ghost:demo")
+    assert comp.skill_registry.resolve("mcp:ghost:demo") is not None, "未枚举来源不得被移除/孤儿"
+
+
+@pytest.mark.asyncio
+async def test_removed_skill_not_restored_on_reconnect(tmp_path: Path) -> None:
+    """成功全量列表缺席 → 移除；后续重连（成功列表仍缺席）不恢复；重新出现在成功列表才重装。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+
+    # 成功全量列表（同连接）缺席 → 移除
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    await comp._restage_mcp_skills()
+    assert "mcp:a:demo" not in comp.skill_registry
+
+    # 重连（新 client）成功列表仍缺席 → 仍不恢复
+    mgr.set_source("a", pairs=[], token=(object(), 2))
+    await comp._restage_mcp_skills()
+    assert "mcp:a:demo" not in comp.skill_registry, "被移除的技能重连不恢复"
+
+    # 重新出现在成功列表 → 重新安装
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 3))
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+
+
+@pytest.mark.asyncio
+async def test_successful_list_removes_orphaned_entry_too(tmp_path: Path) -> None:
+    """已孤儿条目若不在后续成功列表中 → 同样 unregister（不得被重连误当可恢复孤儿）。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+
+    # 确认断开 → 孤儿
+    mgr.usable.discard("a")
+    comp._on_mcp_client_lifecycle("a", "stopped")
+    assert comp.skill_registry.is_orphan("mcp:a:demo")
+
+    # 重连后成功列表缺席 → 孤儿条目移除
+    mgr.set_source("a", pairs=[], token=(object(), 2))
+    comp._on_mcp_client_lifecycle("a", "started")
+    await _settle(comp)
+    assert "mcp:a:demo" not in comp.skill_registry
+
+
+@pytest.mark.asyncio
+async def test_enumeration_failure_keeps_get_skill_working(tmp_path: Path) -> None:
+    """枚举失败（连接存活、不断开）→ refs 保留且 get_skill 仍可解析；不移除不孤儿。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    ref = comp.skill_registry.resolve("mcp:a:demo")
+    assert ref is not None
+
+    mgr.set_source("a", pairs=[], status=SkillEnumerationStatus.ENUMERATION_ERROR, token=(object(), 1))
+    await comp._restage_mcp_skills()
+
+    assert comp.skill_registry.resolve("mcp:a:demo") == ref, "失败列表不得移除/覆盖既有 ref"
+
+
+@pytest.mark.asyncio
+async def test_lazy_timeout_notifies_after_completion_even_without_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lazy 超时后，当前轮完成时必须补发 notify（即使集合未变）。"""
+    comp = _computer(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    token = (object(), 1)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    # 先正常注册一次，使最终轮集合不变
+    mgr = _DetailedManager()
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    revision = comp.skill_registry.revision
+    notified = _spy_notify(comp, monkeypatch)
+
+    class _SlowManager(_DetailedManager):
+        async def enumerate_skill_resources(self, bundle_id: str | None = None) -> SkillResourceEnumeration:
+            started.set()
+            await release.wait()
+            return self.scoped_listings["a"]
+
+    slow = _SlowManager()
+    slow.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = slow  # type: ignore[assignment]
+    comp._skill_discovered_tokens.clear()  # 强制 lazy 触发
+
+    await comp.aensure_skills_discovered(timeout=0.05)
+    assert started.is_set()
+    assert comp.skill_registry.revision == revision
+
+    release.set()
+    await _settle(comp)
+
+    assert comp.skill_registry.revision == revision
+    assert notified, "lazy 超时后的完成轮即使无变化也必须补发 update_skills"

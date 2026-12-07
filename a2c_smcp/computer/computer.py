@@ -175,6 +175,9 @@ class _SkillRefreshOutcome:
 
     registered: list[str]
     changed: bool
+    # 需发 ``server:update_skills``（changed 或 eager 成功强制通知）；与 changed 分离是因为
+    # skill.md §5 要求「连接后的 eager 首装成功」即使集合未变也通知。
+    notify: bool = False
 
 
 if TYPE_CHECKING:
@@ -439,6 +442,10 @@ class Computer(BaseComputer[PromptSession]):
         # 冷却期内不对「同一 client 已失败」重试（避免吃满超时）；lifecycle/通知触发的后台轮次仍会重试，
         # 成功后清除。
         self._skill_refresh_failed_tokens: dict[str, tuple[tuple[object, int], float]] = {}
+        # eager 首装强制通知（skill.md §5：连接后成功枚举即 MUST 发，即使集合未变）。
+        self._skill_force_notify: set[str] = set()
+        # lazy 超时后，当前轮完成时 MUST 补发 notify（无论是否变化）。
+        self._skill_notify_on_complete: bool = False
         self._skill_refresh_stopped: bool = False
 
         # v0.2.1 事件触发链（S14，#67，设计 §8）：多源 SKILL 变更 → 去抖器标脏 → 缓存失效 + 单次 emit。
@@ -846,6 +853,8 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_refresh_inflight = set()
         self._skill_discovered_tokens.clear()
         self._skill_refresh_failed_tokens.clear()
+        self._skill_force_notify.clear()
+        self._skill_notify_on_complete = False
         previous_refresh = self._skill_refresh_task
         self._skill_refresh_task = None
         if previous_refresh is not None and not previous_refresh.done():
@@ -1334,10 +1343,11 @@ class Computer(BaseComputer[PromptSession]):
     ) -> "_SkillRefreshOutcome":
         """执行一轮 mcp 源发现/对账（调用方须持 ``_skill_refresh_lock``）。
 
-        - 枚举并按 **per-source 权威性**对账：``OK``/``UNSUPPORTED_CAPABILITY`` 才参与 present/absent；
-          ``ENUMERATION_ERROR``/``CLIENT_UNAVAILABLE`` 保留既有活跃集合。
+        - 只有 ``OK``（成功完成的全量列表）参与 present/absent：缺席 → **移除**（unregister，含已孤儿
+          条目）；``UNSUPPORTED_CAPABILITY`` / ``ENUMERATION_ERROR`` / ``CLIENT_UNAVAILABLE`` 均不是
+          成功列表 → **保留**既有 refs。
         - ``source_guard``：物化前与每个注册前复核「同一 client + 同代 generation + 可用」；失配丢弃。
-        - 失败根（``failed_uris``）对应的既有 ref 保留（瞬时物化失败不误孤儿，旧包已被原子保留）。
+        - 失败根（``failed_uris``）对应的既有 ref 保留（瞬时物化失败不误删，旧包已被原子保留）。
         - 成功来源记 discovered token；同 client 死亡（token 匹配）的不可用来源标孤儿（兜底漏回调）。
         """
         manager = self.mcp_manager
@@ -1362,6 +1372,7 @@ class Computer(BaseComputer[PromptSession]):
             manager, self._skill_registry, home, listing=listing, source_guard=_guard
         )
 
+        forced = False
         if not listing.detailed:
             # 旧式 duck-typed manager：保留传统全量对账（scoped 旧语义 = 不对账）。
             if scopes is None:
@@ -1371,9 +1382,10 @@ class Computer(BaseComputer[PromptSession]):
                 if not _guard(bid):
                     continue
                 present = set(result.registered_by_source.get(bid, ()))
+                source_prefix = f"mcp:{bid}"
                 if result.failed_uris:
-                    source_prefix = f"mcp:{bid}"
-                    for ref in self._skill_registry.active_refs():
+                    # 单技能物化失败 → 保留其既有条目（active 或 orphan 皆保留，不误删）。
+                    for ref, _orphaned in self._skill_registry.all_refs():
                         if (
                             ref.get("source") == source_prefix
                             and str(ref.get("uri", "")) in result.failed_uris
@@ -1383,13 +1395,19 @@ class Computer(BaseComputer[PromptSession]):
                 def _source_pred(source: str, _bid: str = bid) -> bool:
                     return source == f"mcp:{_bid}"
 
-                self._reconcile_orphans(present, _source_pred)
+                for name in self._skill_registry.all_names_for_source(_source_pred):
+                    if name not in present:
+                        # skill.md §5：成功完成的全量列表中缺席 → **移除**（unregister，不保留孤儿态；
+                        # 重连不恢复，必须重新出现在成功列表才重装）。含已孤儿条目——否则它们会被
+                        # 后续重连误当作可恢复孤儿。
+                        self._skill_registry.unregister(name)
+                if bid in self._skill_force_notify:
+                    # eager 首装成功：即使集合未变也 MUST 发 server:update_skills。
+                    forced = True
+                    self._skill_force_notify.discard(bid)
             for bid, source_state in listing.sources.items():
                 token = listing.tokens.get(bid)
-                if source_state.status in (
-                    SkillEnumerationStatus.OK,
-                    SkillEnumerationStatus.UNSUPPORTED_CAPABILITY,
-                ):
+                if source_state.status is SkillEnumerationStatus.OK:
                     if token is not None and _guard(bid):
                         self._skill_discovered_tokens[bid] = token
                         self._skill_refresh_failed_tokens.pop(bid, None)
@@ -1403,27 +1421,20 @@ class Computer(BaseComputer[PromptSession]):
                         self._orphan_mcp_source(bid)
                     self._skill_discovered_tokens.pop(bid, None)
                     continue
-                # ENUMERATION_ERROR：记失败 token（惰性路径对同一 client 不再反复吃满超时）；
-                # 失败来源保留既有活跃集合。
+                # UNSUPPORTED_CAPABILITY / ENUMERATION_ERROR：**均不是成功列表** → 保留既有 refs，
+                # 不移除、不标孤儿（skill.md §5「枚举失败（连接存活）」）。记失败 token 供惰性冷却；
+                # lifecycle/通知触发的后台轮次仍会重试。
                 if token is not None:
                     self._skill_refresh_failed_tokens[bid] = (
                         token,
                         asyncio.get_running_loop().time(),
                     )
                 self._skill_discovered_tokens.pop(bid, None)
-            if scopes is None:
-                # 全量兜底：active ref 的来源不在本轮快照（无活跃 client）→ 孤儿。
-                # 只做「未出现在 listing.sources」的判定——失败来源在 sources 中，绝不会被此兜底误伤。
-                for ref in self._skill_registry.active_refs():
-                    source = str(ref.get("source", "") or "")
-                    name = str(ref.get("name", "") or "")
-                    if not name or not source.startswith("mcp:"):
-                        continue
-                    if source[len("mcp:"):] not in listing.sources:
-                        self._skill_registry.mark_orphan(name)
 
         changed = self._skill_registry.revision != revision_before
-        return _SkillRefreshOutcome(registered=result.registered, changed=changed)
+        return _SkillRefreshOutcome(
+            registered=result.registered, changed=changed, notify=changed or forced
+        )
 
     def _orphan_mcp_source(self, bundle_id: str) -> bool:
         """按**精确** source 把某 mcp 源的全部活跃 SKILL 标孤儿（不删条目）；返回是否有翻转。"""
@@ -1450,7 +1461,11 @@ class Computer(BaseComputer[PromptSession]):
         """
         try:
             if event == ClientLifecycleEvent.STARTED:
+                if self._skill_refresh_stopped:
+                    return  # 停机后只允许孤儿标记（下方 stopped/unavailable），不得复活调度
                 self._skill_refresh_failed_tokens.pop(bundle_id, None)
+                # eager 首装：成功枚举后 MUST 发 server:update_skills（即使集合未变）。
+                self._skill_force_notify.add(bundle_id)
                 self._mark_skill_refresh_dirty(bundle_id)
                 self._ensure_skill_refresh_task()
                 return
@@ -1462,6 +1477,7 @@ class Computer(BaseComputer[PromptSession]):
             changed = self._orphan_mcp_source(bundle_id)
             self._skill_discovered_tokens.pop(bundle_id, None)
             self._skill_refresh_failed_tokens.pop(bundle_id, None)
+            self._skill_force_notify.discard(bundle_id)
             if changed and not self._skill_refresh_stopped:
                 self._skill_debouncer.mark_dirty()
         except Exception:  # pragma: no cover — 外部回调防御
@@ -1510,8 +1526,13 @@ class Computer(BaseComputer[PromptSession]):
             except Exception as e:
                 logger.error("MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s", e, exc_info=True)
                 failed = True
-            if outcome is not None and outcome.changed and not self._skill_refresh_stopped:
-                self._skill_debouncer.mark_dirty()
+            if outcome is not None:
+                # changed / eager 成功强制通知 / lazy 超时后的补发（§4.4）——后者无论集合是否变化都发。
+                if (
+                    outcome.notify or self._skill_notify_on_complete
+                ) and not self._skill_refresh_stopped:
+                    self._skill_debouncer.mark_dirty()
+                self._skill_notify_on_complete = False
             new_pending = self._skill_refresh_pending
             arrived = new_pending is None or bool(new_pending)
             if failed:
@@ -1582,6 +1603,9 @@ class Computer(BaseComputer[PromptSession]):
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=bound)
         except TimeoutError:
+            # lazy 超时：返回当前活跃集合（不清空既有 refs），当前轮完成时 MUST 补发
+            # server:update_skills（§4.4：无论集合是否变化）。
+            self._skill_notify_on_complete = True
             logger.warning(
                 "client:get_skills 惰性发现超时（%ss），返回当前 registry / lazy discovery timed out", bound
             )
@@ -1623,6 +1647,8 @@ class Computer(BaseComputer[PromptSession]):
         self._skill_refresh_inflight = set()
         self._skill_discovered_tokens.clear()
         self._skill_refresh_failed_tokens.clear()
+        self._skill_force_notify.clear()
+        self._skill_notify_on_complete = False
         self.mcp_manager = manager
         manager.set_client_lifecycle_callback(self._on_mcp_client_lifecycle)
 

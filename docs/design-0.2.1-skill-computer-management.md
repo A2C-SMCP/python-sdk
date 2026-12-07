@@ -229,13 +229,20 @@ blob_handle = base64url( msgpack({
   与 keepalive 收敛 `error` 发 `stopped`/`unavailable`。Python 无 MCP 传输层自动重连，不在此实现。
 - **刷新单飞**：Computer 持一把 `asyncio.Lock` + pending（None = 全量），后台一次性 drain-to-idle
   任务消费；`started`/通知只标脏，**绝不在 MCP 接收循环内 await 枚举**。
-- **对账**：`manager.enumerate_skill_resources` 给出 per-source 结论——`OK`/`UNSUPPORTED_CAPABILITY`
-  为权威（参与 present/absent），`CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页
-  上限）**保留**既有活跃集合。单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为
-  `临时目录 → 原子换入`，失败不删除旧包，并在下次刷新时自愈两段 rename 的崩溃残留。全量轮对
-  「不在本轮活跃快照且无枚举失败记录」的 mcp 来源做安全兜底孤儿。
-- **惰性退避**：同一 client 已 `ENUMERATION_ERROR` 的来源在冷却期（30s）内不参与惰性重试（避免永久
-  坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；lifecycle/通知触发的后台轮次不受此限。
+- **移除 ≠ 孤儿（skill.md §5 最终语义）**：`manager.enumerate_skill_resources` 的 `OK` 是**唯一**
+  权威（成功完成的全量列表）；该列表中缺席的技能 → `unregister`（含已孤儿条目；重连不恢复，必须
+  重新出现在成功列表才重装）。`UNSUPPORTED_CAPABILITY`（未声明 resources）与
+  `CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页上限）**均不是成功列表** →
+  保留既有 refs，不移除、不标孤儿，`get_skill` 仍成功。孤儿只能由**确认断开**触发
+  （stop / keepalive-transport close / remove 停摘段），**去抖窗口 0ms（确认断开即标记）**；重连
+  成功枚举且仍声明 → 恢复。未出现在枚举快照的来源不构成移除/孤儿依据（无全量兜底）。
+  单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为 `临时目录 → 原子换入`，失败不删除旧包，
+  并在下次刷新时自愈两段 rename 的崩溃残留。
+- **通知**：移除/变更 → 轮末 `mark_dirty`（300ms debouncer）→ `server:update_skills`；
+  **eager 首装成功无条件通知**（即使集合未变）；**lazy 超时**的完成轮无论是否变化均补发。
+- **惰性退避**：同一 client 已枚举失败（`ENUMERATION_ERROR`/能力缺失）的来源在冷却期（30s）内
+  不参与惰性重试（避免永久坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；
+  lifecycle/通知触发的后台轮次不受此限。
 - **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
   失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
   不复用旧 token。

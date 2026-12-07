@@ -302,6 +302,18 @@ class SkillRegistry:
             if not entry.orphaned and predicate(str(entry.ref.get("source", "") or ""))
         }
 
+    def all_names_for_source(self, predicate: Callable[[str], bool]) -> set[str]:
+        """按 source 谓词取**全部注册**（含孤儿）的 name 集合（#317 移除对账用）。
+
+        成功全量列表中缺席的技能须 **移除**（unregister），已孤儿条目同样适用——否则它们会在后续
+        重连时被误当作「可恢复孤儿」。
+        """
+        return {
+            name
+            for name, entry in self._entries.items()
+            if predicate(str(entry.ref.get("source", "") or ""))
+        }
+
     # ── 读取 / lookup（返回深拷贝，调用方可安全改写）──────────────────────
     def resolve(self, name: str) -> A2CSkillRef | None:
         """

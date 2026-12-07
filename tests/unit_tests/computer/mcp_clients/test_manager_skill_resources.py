@@ -152,8 +152,8 @@ async def test_enumerate_unavailable_client_is_not_authoritative() -> None:
     assert out.tokens["dead"] == (dead, 0)
 
 
-async def test_enumerate_unsupported_capability_is_authoritative_empty() -> None:
-    """可用会话 + initialize 结果自洽时，未声明 resources = 权威空集。"""
+async def test_enumerate_unsupported_capability_is_not_authoritative() -> None:
+    """未声明 resources 不是成功列表 → 非权威（不得作为移除/孤儿依据，调用方保留既有 refs）。"""
     client = _RaisingClient(MCPCapabilityNotSupportedError("no resources capability"))
     client.initialize_result = object()  # type: ignore[attr-defined]
     mgr = MCPServerManager()
@@ -162,7 +162,7 @@ async def test_enumerate_unsupported_capability_is_authoritative_empty() -> None
     out = await mgr.enumerate_skill_resources()
 
     assert out.sources["noskills"].status is SkillEnumerationStatus.UNSUPPORTED_CAPABILITY
-    assert out.authoritative == {"noskills"}
+    assert out.authoritative == set()
     assert out.pairs == []
 
 

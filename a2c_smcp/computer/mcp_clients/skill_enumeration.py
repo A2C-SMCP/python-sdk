@@ -12,10 +12,10 @@ MCP 源 ``skill://`` 枚举结果（#317 / mirror rust-sdk#308）。
     watcher（watchdog）等重依赖，manager 不应为此增负；本模块只依赖 ``mcp.types`` 与标准库。
 
 语义 / Semantics:
-    - ``OK``：完整枚举（含 0 条 = **权威空集**）。
-    - ``UNSUPPORTED_CAPABILITY``：Server 未声明 ``resources`` 能力 → 权威空集。
-    - ``CLIENT_UNAVAILABLE``：client 未激活 / 会话不可用 → **保留**既有活跃集合。
-    - ``ENUMERATION_ERROR``：枚举异常 / 翻页上限 / 超时 → **保留**既有活跃集合。
+    - ``OK``：完整枚举（含 0 条 = **权威空集**，是移除的权威依据）。
+    - ``UNSUPPORTED_CAPABILITY``：Server 未声明 ``resources`` 能力——**不是**成功列表 → **保留**既有集合。
+    - ``CLIENT_UNAVAILABLE``：client 未激活 / 会话不可用 → **保留**既有集合。
+    - ``ENUMERATION_ERROR``：枚举异常 / 翻页上限 / 超时 → **保留**既有集合。
 """
 
 from __future__ import annotations
@@ -71,11 +71,13 @@ class SkillResourceEnumeration:
 
     @property
     def authoritative(self) -> set[str]:
-        """本轮枚举结果可作为「权威集合」的来源 / Sources whose enumeration is authoritative."""
+        """本轮**成功完成的全量列表**的来源（移除的权威依据）/ Sources with a completed successful list.
+
+        skill.md §5：只有成功完成的全量列表才是移除依据；``UNSUPPORTED_CAPABILITY`` 与
+        ``ENUMERATION_ERROR`` 均不是成功列表，不得作为移除/孤儿依据。
+        """
         return {
-            bid
-            for bid, source in self.sources.items()
-            if source.status in (SkillEnumerationStatus.OK, SkillEnumerationStatus.UNSUPPORTED_CAPABILITY)
+            bid for bid, source in self.sources.items() if source.status is SkillEnumerationStatus.OK
         }
 
     @classmethod
