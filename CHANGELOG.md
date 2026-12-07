@@ -1096,14 +1096,26 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   socketio 在**每次连接尝试时**求值：`headers` 每 `connect()` 起点、`auth` 每次成功建立 Engine.IO 连接
   （namespace CONNECT 之前；未建链不调用）。`**kwargs` 仍在末尾——调用方显式 `auth=` / `headers=` 覆盖优先，
   且此时 provider 对应方法不再被调用（行为变化）。
-- **provider 契约文档化**（`docs/guides/agent-guide.md`）：自定义 provider 示例改为 `get_connection_auth`
-  返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，删除陈旧 `Authorization` 示例）；补
-  「需缓存/自带超时、异常不内嵌 secret、不得回调 client；显式覆盖优先」契约与求值时机表。
+- **重连尝试中 provider 抛「循环外异常类型」不再杀死重连**（审查 🔴）：provider 在 `connect()` 内求值
+  （如 `get_connection_headers`），可能抛 `httpx.ConnectError` / `requests.exceptions.ConnectionError` /
+  裸 `OSError` 等——均非内建 `ConnectionError` 子类，上游重连循环不吞 ⇒ 重连线程/任务死亡、永久失联。
+  现 `connect()` 覆写在**仅当本次调用来自重连循环**时，复用既有 Y10 契约规整为 socketio `ConnectionError`
+  让有界重试继续；首连 / 宿主手工连接仍原生透传。并加固 `in_reconnect_loop` 的启动竞态兜底
+  （`_reconnect_task` 赋值前用调用栈判定），消除 sync 侧「负随机延迟 ⇒ 线程在赋值前进入 connect」的竞态。
+- **provider 契约文档化**（`docs/guides/agent-guide.md` + `AgentAuthProvider` / `connect_to_server` docstring）：
+  自定义 provider 示例改为 `get_connection_auth` 返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，
+  删除陈旧 `Authorization` 示例）；补求值时机表、「需缓存/自带超时、异常不内嵌 secret、不得回调 client」
+  与**线程/循环语境**（sync 自动重连在 socketio 后台线程、async 在事件循环）契约。
+- **显式 `auth=`/`headers=` 的静态值不会刷新**：覆盖 provider 时该值被 socketio 缓存并在每次自动重连原样
+  复用（等同重新引入本 bug）——文档明示，轮换凭据必须走 provider（callable）。
+- **异常语义按路径不同（与上游版本相关）**：首连路径 provider 异常原样冒出（SDK 不包装；python-socketio
+  对 auth 求值的可见性随版本不同）；重连循环内 SDK 规整为 `ConnectionError` 以继续有界重试。依赖不升级，
+  上游可见性差异另案 **#318**。
 - **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
   强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
-  补「瞬时 provider 失败一次后有界重试用 B 自愈」与「首次连接 provider 抛错」的**版本无关终态**用例；
-  单测钉 bound method 形态、provider 轮换取值、显式覆盖（provider 不再被急切调用）、`auth=None`、
-  provider 异常原生透传。依赖不升级（异常可见性版本差异另案 #318）。
+  补「瞬时 provider 失败自愈」「headers 循环外异常自愈」「首次连接 provider 抛错」用例；单测钉 bound
+  method 形态、provider 轮换取值、显式覆盖（provider 不再被急切调用）、`auth=None`、首连异常原生透传。
+
 ## [0.4.0] - 2026-08-25
 
 > **A2C-SMCP 协议 v0.4.0 GA 实现**。SDK 包版本 `0.4.0`，`PROTOCOL_VERSION` 同步为 `0.4.0`。

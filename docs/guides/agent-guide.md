@@ -131,14 +131,21 @@ class MyAuthProvider(AgentAuthProvider):
 
 实现要求：
 
-- **必须自带缓存 / 刷新/ 超时**：该方法会在自动重连循环里被反复调用（间隔由 `reconnection_delay` 控制）；
+- **必须自带缓存 / 刷新 / 超时**：该方法会在自动重连循环里被反复调用（间隔由 `reconnection_delay` 控制）；
   不要在调用内做无界阻塞（如同步网络取 token 无超时），也不要每次全新签发造成抖动。
-- **异常原生透传**：provider 抛出的异常会从连接路径透出（SDK 不包装、不吞、不重试成死循环）；
+- **注意调用线程 / 事件循环**：**sync** 客户端的首连在宿主调用线程上求值，**自动重连在 socketio 的重连后台线程**
+  上求值；**async** 客户端恒在事件循环内。provider 内的可变状态（token 缓存 / `requests.Session` /
+  线程亲和的签发器）必须线程安全（或按线程隔离）。
+- **异常语义（按路径不同）**：**首连**路径上 provider 异常原样冒出（SDK 不包装；上游对 auth 求值的可见性可能
+  随 python-socketio 版本不同——见 #318）；**自动重连循环内**，SDK 会把 provider 异常规整为 socketio
+  `ConnectionError`，让循环按 `reconnection_attempts` / 退避继续重试（一次瞬时失败不会终结自愈）。
   消息中**不得内嵌 token / secret**（可能进日志）。
 - **不得回调 client**：provider 不得调用同一个 `SMCPAgentClient` / `AsyncSMCPAgentClient` 的任何连接/事件方法
   （会与 socketio 连接循环重入）。
-- **显式覆盖**：调用 `connect_to_server(url, auth=..., headers=...)` 时，显式参数**优先**于 provider；
-  此时 provider 对应方法**不会被调用**（`auth=None` 表示本次连接不带 auth dict）。
+- **显式覆盖的静态值不会刷新**：调用 `connect_to_server(url, auth=..., headers=...)` 时，显式参数**优先**于
+  provider 且 provider 对应方法**不会被调用**（`auth=None` 表示本次连接不带 auth dict）；但显式传入的是
+  **一次性静态值**，socketio 会缓存它并在之后每次自动重连**原样复用**——轮换凭据请走 provider（callable），
+  否则等同重新引入 #316。
 
 ## 事件处理
 

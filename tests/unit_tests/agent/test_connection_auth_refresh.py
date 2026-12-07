@@ -127,20 +127,49 @@ async def test_async_explicit_auth_none_is_passed_through(monkeypatch: pytest.Mo
     assert captured["auth"] is None
 
 
-def test_sync_provider_exception_propagates_natively(monkeypatch: pytest.MonkeyPatch) -> None:
-    """provider 异常在**连接期**原生透传（不包装）：断言自定义类型与消息，不依赖上游版本。"""
+class _Boom(RuntimeError):
+    """provider 自有异常类型（非 socketio / 非内建 ConnectionError）。"""
 
-    class _Boom(RuntimeError):
-        pass
 
-    class _BoomAuth(_CountingAuth):
-        def get_connection_auth(self) -> dict[str, Any] | None:
-            raise _Boom("signer unavailable")
+class _BoomAuth(_CountingAuth):
+    def get_connection_auth(self) -> dict[str, Any] | None:
+        raise _Boom("signer unavailable")
 
+
+def test_sync_first_connect_provider_exception_surfaces_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """**首连**路径 provider 异常原生透传：由 socketio 在连接期求值后原样冒出（不包装）。
+
+    用「会真实求值 auth 的 connect 替身」驱动——若 `connect_to_server` 退回急切调用或包装异常，
+    `reached` 计数 / 异常类型断言会转红。
+    """
     provider = _BoomAuth()
     agent = SMCPAgentClient(auth_provider=provider)
-    captured = _capture_sync(monkeypatch, agent)
+    reached = {"connect": 0}
 
-    agent.connect_to_server(_URL)
+    def _fake_connect(url: str, **kwargs: Any) -> None:
+        reached["connect"] += 1
+        kwargs["auth"]()  # 模拟 socketio 在连接期对 callable 求值
+
+    monkeypatch.setattr(agent, "connect", _fake_connect)
+
     with pytest.raises(_Boom, match="signer unavailable"):
-        captured["auth"]()
+        agent.connect_to_server(_URL)
+    assert reached["connect"] == 1, "求值必须发生在 connect 期（而非 connect_to_server 急切调用）"
+
+
+@pytest.mark.asyncio
+async def test_async_first_connect_provider_exception_surfaces_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """async 镜像：首连 provider 异常原生透传。"""
+    provider = _BoomAuth()
+    agent = AsyncSMCPAgentClient(auth_provider=provider)
+    reached = {"connect": 0}
+
+    async def _fake_connect(url: str, **kwargs: Any) -> None:
+        reached["connect"] += 1
+        kwargs["auth"]()
+
+    monkeypatch.setattr(agent, "connect", _fake_connect)
+
+    with pytest.raises(_Boom, match="signer unavailable"):
+        await agent.connect_to_server(_URL)
+    assert reached["connect"] == 1

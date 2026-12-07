@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from types import FrameType
 from typing import Any, cast
 
 from socketio.exceptions import ConnectionError as SioConnectionError
@@ -70,15 +72,34 @@ def _reconnect_task_alive(client: Any) -> bool:
     return not done() if callable(done) else False
 
 
+def _stack_has_reconnect_frame() -> bool:
+    """当前调用栈里是否有上游 ``_handle_reconnect`` 帧（#316 竞态兜底）。
+
+    上游在 ``start_background_task(...)`` **之后**才把线程/任务赋给 ``_reconnect_task``；sync 侧
+    ``start()`` 立即起跑，而首拍延迟含随机量（``delay += 0.5*(2r-1)`` 可为负）⇒ 重连线程可能**在赋值前**
+    就进入 ``connect()``。此时任务身份判据失效（``_reconnect_task is None``），用调用栈兜底。只在
+    ``_reconnect_task`` 为空的路径上调用（首连 / 宿主手工连接），开销可忽略。
+    """
+    frame: FrameType | None = sys._getframe(1)
+    depth = 0
+    while frame is not None and depth < 32:
+        if frame.f_code.co_name == "_handle_reconnect":
+            return True
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
 def in_reconnect_loop(client: Any) -> bool:
     """当前调用是否**来自**上游重连循环本身（``connect()`` 覆写据此区分首连与重连尝试）。
 
     判据是「当前 task / 线程就是 ``_reconnect_task``」——比 ``retry=False`` 精确（调用方也可能显式传它）。
-    / True when the current task/thread *is* socketio's reconnect task.
+    ``_reconnect_task`` 尚未赋值（sync 侧启动竞态）时退回调用栈判据，见 :func:`_stack_has_reconnect_frame`。
+    / True when the current task/thread *is* socketio's reconnect task (stack fallback pre-assignment).
     """
     task = getattr(client, "_reconnect_task", None)
     if task is None:
-        return False
+        return _stack_has_reconnect_frame()
     if isinstance(task, threading.Thread):
         return task is threading.current_thread()
     try:

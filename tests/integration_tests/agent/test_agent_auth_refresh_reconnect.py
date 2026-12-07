@@ -92,6 +92,12 @@ class _AuthRecordingNamespace(MockComputerServerNamespace):
         self.auth_provider = provider
         self.join_record: list[tuple[str, dict]] = []
         self.joined = asyncio.Event()
+        self.connect_count = 0
+
+    async def on_connect(self, sid: str, environ: dict, auth: dict | None = None) -> bool:  # type: ignore[override]
+        result = await super().on_connect(sid, environ, auth)
+        self.connect_count += 1
+        return result
 
     async def on_server_join_office(self, sid: str, data: Any):  # type: ignore[override]
         result = await super().on_server_join_office(sid, data)
@@ -115,6 +121,12 @@ class _SyncAuthRecordingNamespace(MockSyncSMCPNamespace):
         self.auth_provider = provider
         self.join_record: list[tuple[str, dict]] = []
         self.join_event = threading.Event()
+        self.connect_count = 0
+
+    def on_connect(self, sid: str, environ: dict, auth: dict | None = None) -> bool:  # type: ignore[override]
+        result = super().on_connect(sid, environ, auth)
+        self.connect_count += 1
+        return result
 
     def on_server_join_office(self, sid: str, data: Any = None, *_extra: Any) -> Any:  # type: ignore[override]
         result = super().on_server_join_office(sid, data, *_extra)
@@ -125,16 +137,20 @@ class _SyncAuthRecordingNamespace(MockSyncSMCPNamespace):
 
 # ── Agent 侧：可轮换 token 的 provider ───────────────────────────────────────────
 class _RotatingAgentAuth(DefaultAgentAuthProvider):
-    """``get_connection_auth`` 每次返回 ``box["token"]`` 的**当前值**（模拟带 TTL 的签发器）。"""
+    """``get_connection_auth`` 每次返回 ``box["token"]`` 的**当前值**（模拟带 TTL 的签发器），并计数调用。"""
 
     def __init__(self, box: dict[str, str]) -> None:
         super().__init__(agent_id=_AGENT_NAME, office_id=_OFFICE)
         self.box = box
+        self.auth_calls = 0
+        self.header_calls = 0
 
     def get_connection_auth(self) -> dict[str, Any] | None:
+        self.auth_calls += 1
         return {"token": self.box["token"]}
 
     def get_connection_headers(self) -> dict[str, str]:
+        self.header_calls += 1
         return {"X-Route": self.box.get("route", "r1")}
 
 
@@ -330,10 +346,11 @@ class _FlakyAgentAuth(_RotatingAgentAuth):
         self.fail_next_auth = 0
 
     def get_connection_auth(self) -> dict[str, Any] | None:
+        self.auth_calls += 1
         if self.fail_next_auth > 0:
             self.fail_next_auth -= 1
             raise SioConnectionError("signer temporarily unavailable")
-        return super().get_connection_auth()
+        return {"token": self.box["token"]}
 
 
 @pytest.mark.asyncio
@@ -424,7 +441,7 @@ async def test_async_first_connect_provider_error_terminal_state(
     basic_server_port: int,
 ) -> None:
     """首次连接时 provider 抛错：连接失败、错误文本不含 secret；不断言 provider 原类型/文案（版本无关）。"""
-    provider, _ns = rotating_server
+    provider, ns = rotating_server
     box = {"token": _TOKEN_A, "route": "r1"}
     auth = _FlakyAgentAuth(box)
     auth.fail_next_auth = 1
@@ -435,5 +452,107 @@ async def test_async_first_connect_provider_error_terminal_state(
         text = str(exc_info.value)
         assert _TOKEN_A not in text and _TOKEN_B not in text, f"错误文本不得含 secret：{text}"
         assert SMCP_NAMESPACE not in agent.namespaces, "连接失败后不得留下已连接命名空间"
+        # provider 专属可观测（防「fixture 起不来 / 端口失败」也绿）：provider 确实被求值过，
+        # 且服务端从未收到 namespace CONNECT（auth 建链前/时失败）。
+        assert auth.auth_calls >= 1, "provider 必须被实际调用（否则不是 provider 抛错场景）"
+        assert ns.connect_count == 0, "provider 抛错时服务端不得看到 namespace CONNECT"
     finally:
         await agent.disconnect()
+
+
+# ── 🔴 重连循环内的「循环外异常类型」（审查）：必须被规整 → 有界重试自愈 ─────────
+class _LoopExternalFailureHeadersAuth(_RotatingAgentAuth):
+    """``get_connection_headers`` 抛出**非内建 ConnectionError**（模拟 httpx/requests 的传输异常）。"""
+
+    def __init__(self, box: dict[str, str]) -> None:
+        super().__init__(box)
+        self.fail_next_headers = 0
+
+    def get_connection_headers(self) -> dict[str, str]:
+        self.header_calls += 1
+        if self.fail_next_headers > 0:
+            self.fail_next_headers -= 1
+            # 裸 OSError：不是内建 ``ConnectionError`` 子类，socketio 重连循环的
+            # ``except (ConnectionError, ValueError)`` 不吞 ⇒ 未规整时会杀死线程/任务。
+            raise OSError("signer transport temporarily down")
+        return {"X-Route": self.box.get("route", "r1")}
+
+
+@pytest.mark.asyncio
+async def test_async_reconnect_headers_loop_external_error_self_heals(
+    rotating_server: tuple[_RotatingTokenAuthProvider, _AuthRecordingNamespace],
+    basic_server_port: int,
+) -> None:
+    """async：重连尝试中 headers 抛循环外异常 → 规整为 ConnectionError → 有界重试 → 用 B 自愈。"""
+    provider, ns = rotating_server
+    box = {"token": _TOKEN_A, "route": "r1"}
+    auth = _LoopExternalFailureHeadersAuth(box)
+    agent = AsyncSMCPAgentClient(
+        auth_provider=auth,
+        reconnection=True,
+        reconnection_attempts=10,
+        reconnection_delay=0.1,
+        reconnection_delay_max=0.3,
+    )
+    try:
+        await agent.connect_to_server(f"http://localhost:{basic_server_port}", socketio_path="/socket.io")
+        first_sid = agent.namespaces[SMCP_NAMESPACE]
+        await agent.join_office(_OFFICE, _AGENT_NAME, namespace=SMCP_NAMESPACE)
+        await asyncio.wait_for(ns.joined.wait(), timeout=_CONNECT_TIMEOUT)
+
+        ns.joined.clear()
+        provider.valid_token = _TOKEN_B
+        box["token"] = _TOKEN_B
+        auth.fail_next_headers = 1
+        ws = agent.eio.ws
+        assert ws is not None
+        await ws.close()
+
+        new_sid = await _wait_for_new_sid(agent, first_sid, provider)
+        assert provider.accepted[-1] == _TOKEN_B
+        await asyncio.wait_for(ns.joined.wait(), timeout=_CONNECT_TIMEOUT)
+        assert ns.join_record[-1][0] == new_sid, "循环外异常后必须仍能入房（重连任务不得死亡）"
+    finally:
+        await agent.disconnect()
+
+
+def test_sync_reconnect_headers_loop_external_error_self_heals(
+    rotating_sync_server: tuple[_RotatingSyncTokenAuthProvider, _SyncAuthRecordingNamespace],
+    sync_server_port: int,
+) -> None:
+    """sync 镜像：headers 循环外异常 → 规整 → 有界重试 → 自愈（重连线程不得死亡）。"""
+    provider, ns = rotating_sync_server
+    box = {"token": _TOKEN_A, "route": "r1"}
+    auth = _LoopExternalFailureHeadersAuth(box)
+    agent = SMCPAgentClient(
+        auth_provider=auth,
+        reconnection=True,
+        reconnection_attempts=10,
+        reconnection_delay=0.1,
+        reconnection_delay_max=0.3,
+    )
+    try:
+        agent.connect_to_server(f"http://localhost:{sync_server_port}", socketio_path="/socket.io")
+        first_sid = agent.namespaces[SMCP_NAMESPACE]
+        agent.join_office(_OFFICE, _AGENT_NAME, namespace=SMCP_NAMESPACE)
+        assert ns.join_event.wait(timeout=_CONNECT_TIMEOUT), "首连入房未被服务端收到"
+
+        ns.join_event.clear()
+        provider.valid_token = _TOKEN_B
+        box["token"] = _TOKEN_B
+        auth.fail_next_headers = 1
+        ws = agent.eio.ws
+        assert ws is not None
+        ws.abort()
+
+        _wait_until(
+            lambda: agent.namespaces.get(SMCP_NAMESPACE) not in (None, first_sid),
+            lambda: (
+                "循环外异常后重连线程死亡/未自愈（服务端拒绝序列: "
+                f"{provider.rejected}；已接受: {provider.accepted}）"
+            ),
+        )
+        assert provider.accepted[-1] == _TOKEN_B
+        assert ns.join_event.wait(timeout=_CONNECT_TIMEOUT), "循环外异常后必须仍能入房"
+    finally:
+        agent.disconnect()

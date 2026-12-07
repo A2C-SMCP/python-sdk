@@ -230,6 +230,18 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
             if loop_error is None or loop_error is e:
                 raise
             raise loop_error from e
+        except Exception as e:  # noqa: BLE001 - 仅重连循环内规整；首连/宿主手工连接原样透传
+            # #316：provider 的 ``get_connection_headers`` 等**在 connect() 内求值**的回调可能抛出
+            # 循环外异常类型（``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` / 裸
+            # ``OSError`` 等——它们都不是内建 ``ConnectionError`` 子类）。上游重连循环只吞
+            # ``ConnectionError`` / ``ValueError``，漏网异常会杀死重连线程/任务：不再重试、
+            # ``__disconnect_final`` 不触发 ⇒ 客户端永久失联。故**仅当本次调用来自重连循环**时，
+            # 复用既有 Y10 契约（:func:`translate_reconnect_attempt_error`）规整为 ``ConnectionError``
+            # 让有界重试继续；首连 / 宿主手工连接维持原生透传（``loop_error is None`` ⇒ ``raise``）。
+            loop_error = translate_reconnect_attempt_error(self, e, logger)
+            if loop_error is None:
+                raise
+            raise loop_error from e
 
     def disconnect(self) -> None:
         """
@@ -261,7 +273,13 @@ class SMCPAgentClient(Client, BaseAgentSyncClient):
                 Namespace; fall back to the instance namespace if omitted. When a new
                 value is provided explicitly, the instance namespace is updated and event
                 handlers are re-registered so that subscriptions bind to the right namespace.
-            **kwargs: 连接参数 / Connection parameters
+            **kwargs: 连接参数 / Connection parameters。
+                其中 ``auth`` / ``headers`` 默认由 provider 的 bound method 提供，由 python-socketio 在每次
+                建链 / connect 尝试时求值（#316；token 轮换后可自动刷新）。显式传入会**覆盖** provider
+                （provider 对应方法不再被调用），但显式值是**一次性静态值**，会被 socketio 缓存并在自动重连时
+                原样复用——需要轮换凭据时不要用显式值。
+                ``auth`` / ``headers`` default to the provider bound methods (re-evaluated per attempt, #316);
+                explicit values override the provider and are static (reused on every auto-reconnect).
         """
         # 若显式指定命名空间且与实例当前值不同，则更新并重新注册事件处理器
         # If explicit namespace differs from instance, update and re-register handlers

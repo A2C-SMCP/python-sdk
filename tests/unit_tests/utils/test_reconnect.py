@@ -32,7 +32,7 @@ from a2c_smcp.agent.sync_client import SMCPAgentClient
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.socketio.client import SMCPComputerClient
 from a2c_smcp.smcp import SMCP_NAMESPACE
-from a2c_smcp.utils.reconnect import forget_finished_reconnect_task
+from a2c_smcp.utils.reconnect import forget_finished_reconnect_task, in_reconnect_loop
 
 _DEADLINE = 3.0
 _QUIESCENCE = 0.2
@@ -413,3 +413,22 @@ def test_sync_abort_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         task.join(_DEADLINE)
     assert not task.is_alive()
     assert calls == 2
+
+
+def test_in_reconnect_loop_stack_fallback_before_task_assignment() -> None:
+    """#316 竞态兜底：``_reconnect_task`` 尚未赋值时，用调用栈里的 ``_handle_reconnect`` 帧识别重连循环.
+
+    上游在 ``start_background_task(...)`` **之后**才赋值；sync 线程可能因随机负延迟在赋值前进入
+    ``connect()``——只靠任务身份会把这次调用误判成「首连」，令异常规整失效、重连线程死亡。
+    """
+
+    class _Client:
+        _reconnect_task = None
+
+    client = _Client()
+
+    def _handle_reconnect() -> bool:  # 同名函数：构造「赋值前」的调用栈形态
+        return in_reconnect_loop(client)
+
+    assert _handle_reconnect() is True
+    assert in_reconnect_loop(client) is False  # 普通调用栈不得误判
