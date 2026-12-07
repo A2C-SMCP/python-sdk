@@ -1100,8 +1100,14 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   （如 `get_connection_headers`），可能抛 `httpx.ConnectError` / `requests.exceptions.ConnectionError` /
   裸 `OSError` 等——均非内建 `ConnectionError` 子类，上游重连循环不吞 ⇒ 重连线程/任务死亡、永久失联。
   现 `connect()` 覆写在**仅当本次调用来自重连循环**时，复用既有 Y10 契约规整为 socketio `ConnectionError`
-  让有界重试继续；首连 / 宿主手工连接仍原生透传。并加固 `in_reconnect_loop` 的启动竞态兜底
-  （`_reconnect_task` 赋值前用调用栈判定），消除 sync 侧「负随机延迟 ⇒ 线程在赋值前进入 connect」的竞态。
+  让有界重试继续；首连 / 宿主手工连接仍原生透传。规整时记一条 **sanitized WARNING**（不带 `exc_info`，
+  避免「无限静默重连」掩盖根因；异常消息可能含宿主数据）。并加固 `in_reconnect_loop` 的启动竞态兜底
+  （`_reconnect_task` 赋值前用调用栈判定，**只认 `socketio.*` / `engineio.*` 模块内的 `_handle_reconnect`
+  帧**），消除 sync 侧「负随机延迟 ⇒ 线程在赋值前进入 connect」导致的**异常分类**竞态（该启动窗口内
+  宿主 `disconnect()` 的中止语义仍是既有边界，见下）。
+- **Computer 侧同构预置（#318 前置）**：`SMCPComputerClient.connect` 覆写同样补「重连循环内规整循环外
+  异常类型」兜底。锁定 engineio 4.12.3 下 provider 异常在建链处理器内被吞、暂不可达；engineio ≥4.14.0
+  起处理器异常改重抛（#318），届时该加固生效。
 - **provider 契约文档化**（`docs/guides/agent-guide.md` + `AgentAuthProvider` / `connect_to_server` docstring）：
   自定义 provider 示例改为 `get_connection_auth` 返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，
   删除陈旧 `Authorization` 示例）；补求值时机表、「需缓存/自带超时、异常不内嵌 secret、不得回调 client」
@@ -1113,7 +1119,9 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   上游可见性差异另案 **#318**。
 - **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
   强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
-  补「瞬时 provider 失败自愈」「headers 循环外异常自愈」「首次连接 provider 抛错」用例；单测钉 bound
+  补「瞬时 provider 失败自愈」「headers 循环外异常自愈（含失败注入已消费 / headers 多次求值断言）」
+  「首次连接 provider 抛错」用例；Computer 侧补「循环外异常规整 / 非循环原生透传」单测与 foreign-exception
+  wire 用例（为 #318 升级预置）；单测钉 bound
   method 形态、provider 轮换取值、显式覆盖（provider 不再被急切调用）、`auth=None`、首连异常原生透传。
 
 ## [0.4.0] - 2026-08-25

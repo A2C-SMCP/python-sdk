@@ -416,10 +416,11 @@ def test_sync_abort_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_in_reconnect_loop_stack_fallback_before_task_assignment() -> None:
-    """#316 竞态兜底：``_reconnect_task`` 尚未赋值时，用调用栈里的 ``_handle_reconnect`` 帧识别重连循环.
+    """#316 竞态兜底：``_reconnect_task`` 尚未赋值时，用**上游模块内**的 ``_handle_reconnect`` 帧识别循环.
 
     上游在 ``start_background_task(...)`` **之后**才赋值；sync 线程可能因随机负延迟在赋值前进入
     ``connect()``——只靠任务身份会把这次调用误判成「首连」，令异常规整失效、重连线程死亡。
+    兜底只认 ``socketio.*`` / ``engineio.*`` 模块内的同名帧（宿主同名包装函数不得误判）。
     """
 
     class _Client:
@@ -427,8 +428,20 @@ def test_in_reconnect_loop_stack_fallback_before_task_assignment() -> None:
 
     client = _Client()
 
-    def _handle_reconnect() -> bool:  # 同名函数：构造「赋值前」的调用栈形态
+    # 正对照：伪造 socketio 模块内的 `_handle_reconnect` 帧（赋值前的真实调用栈形态）
+    ns: dict[str, Any] = {"__name__": "socketio.client"}
+    exec("def _handle_reconnect(cb):\n    return cb()\n", ns)  # noqa: S102 - 测试内构造帧
+    assert ns["_handle_reconnect"](lambda: in_reconnect_loop(client)) is True
+
+    # 负对照：宿主（本测试模块）里的同名函数不得被误判
+    assert _call_local_same_name(client) is False
+    assert in_reconnect_loop(client) is False  # 普通调用栈不得误判
+
+
+def _call_local_same_name(client: Any) -> bool:
+    """在**非上游模块**里定义同名函数：模块校验必须把它排除。"""
+
+    def _handle_reconnect() -> bool:
         return in_reconnect_loop(client)
 
-    assert _handle_reconnect() is True
-    assert in_reconnect_loop(client) is False  # 普通调用栈不得误判
+    return _handle_reconnect()

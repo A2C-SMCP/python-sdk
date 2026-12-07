@@ -21,7 +21,7 @@ socketio 自动重连窗口的共享护栏 / Shared guards for socketio's auto-r
    统一为：置中止位 + ERROR 日志 + 交还一个 ``ConnectionError`` 让循环下一拍中止 ⇒ 上游触发
    ``__disconnect_final`` ⇒ 既有钩子清意图。
 
-**依赖上游私有属性**（``_reconnect_task`` / ``_reconnect_abort``）：这是唯一可用的接缝（公开的
+**依赖上游私有属性与帧名**（``_reconnect_task`` / ``_reconnect_abort`` / ``_handle_reconnect`` 帧名）：这是唯一可用的接缝（公开的
 ``shutdown()`` 在「已连接」时只做 ``disconnect()``、不适用于「重连循环内部」），已按 5.14.3 源码核对；
 升级 python-socketio 时须复核 ``_handle_reconnect`` 的形状。
 Relies on socketio's private reconnect attributes — the only available seam; re-verify on upgrades.
@@ -54,6 +54,10 @@ _ABORT_POLL_INTERVAL = 0.05
 #: Upper bound for the abort wait; on expiry we warn and return (intent already cleared, abort flag still set).
 _ABORT_WAIT_TIMEOUT = 10.0
 
+#: 上游重连循环所在模块前缀（栈兜底只认这些模块里的 ``_handle_reconnect`` 帧）/
+#: Modules whose ``_handle_reconnect`` frame counts as a reconnect attempt (stack fallback).
+_RECONNECT_LOOP_MODULES = ("socketio.", "engineio.")
+
 _logger = logging.getLogger(__name__)
 
 
@@ -84,7 +88,10 @@ def _stack_has_reconnect_frame() -> bool:
     depth = 0
     while frame is not None and depth < 32:
         if frame.f_code.co_name == "_handle_reconnect":
-            return True
+            # 只认上游模块内的同名帧：宿主/框架里同名的包装函数不得被误判为「重连尝试」。
+            module = frame.f_globals.get("__name__", "")
+            if module.startswith(_RECONNECT_LOOP_MODULES):
+                return True
         frame = frame.f_back
         depth += 1
     return False

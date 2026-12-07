@@ -83,6 +83,7 @@ from a2c_smcp.smcp import (
     MCPServerConfig as SMCPServerConfigDict,
 )
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
+from a2c_smcp.utils.diagnostics import exception_text
 from a2c_smcp.utils.handshake import (
     DEFAULT_HANDSHAKE_TRANSPORTS,
     HANDSHAKE_CONNECT_ERRORS,
@@ -547,6 +548,18 @@ class SMCPComputerClient(AsyncClient):
             # Protocol §4 MUST: proactively disconnect before raising (anti reconnect-loop)
             await self.disconnect()
             raise build_protocol_version_error(payload) from e
+        except Exception as e:  # noqa: BLE001 - 仅重连循环内规整；首连/宿主手工连接原样透传
+            # #316（Computer 镜像）：``auth_provider`` 在**建链期**求值，可抛循环外异常类型
+            # （``httpx.ConnectError`` / ``aiohttp.ClientError`` / 裸 ``OSError``）。上游重连循环只吞
+            # ``ConnectionError`` / ``ValueError``，漏网异常会杀死重连任务、``__disconnect_final`` 不触发
+            # ⇒ 入房意图残留。锁定 engineio 4.12.3 下该异常在处理器内被吞、暂不可达；engineio ≥4.14.0
+            # 起处理器异常改重抛（见 #318），故此处与 Agent 同构预置兜底：仅当本次调用来自重连循环时，
+            # 复用既有 Y10 契约规整为 ``ConnectionError``；首连 / 宿主手工连接维持原生透传。
+            loop_error = translate_reconnect_attempt_error(self, e, logger)
+            if loop_error is None:
+                raise
+            logger.warning("重连尝试失败（非连接类异常，已规整以继续有界重试）: %s", exception_text(e))
+            raise loop_error from e
 
     async def disconnect(self) -> None:
         """

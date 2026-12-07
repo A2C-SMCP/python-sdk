@@ -61,6 +61,7 @@ from a2c_smcp.smcp import (
     UpdateToolListNotification,
 )
 from a2c_smcp.utils.blob import PutBlobResult, drain_blob, pump_blob
+from a2c_smcp.utils.diagnostics import exception_text
 from a2c_smcp.utils.handshake import (
     DEFAULT_HANDSHAKE_TRANSPORTS,
     HANDSHAKE_CONNECT_ERRORS,
@@ -214,6 +215,9 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
             loop_error = translate_reconnect_attempt_error(self, e, logger)
             if loop_error is None:
                 raise
+            # 非连接类异常（provider / 上游编程错误）在此规整后不再带 traceback 逃出：留一条 **sanitized**
+            # WARNING，避免「无限静默重连」掩盖根因；不附 exc_info（异常消息可能含宿主数据 / secret）。
+            logger.warning("重连尝试失败（非连接类异常，已规整以继续有界重试）: %s", exception_text(e))
             raise loop_error from e
 
     async def disconnect(self) -> None:

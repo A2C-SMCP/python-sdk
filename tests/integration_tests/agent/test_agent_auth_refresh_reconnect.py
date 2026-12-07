@@ -512,6 +512,9 @@ async def test_async_reconnect_headers_loop_external_error_self_heals(
         assert provider.accepted[-1] == _TOKEN_B
         await asyncio.wait_for(ns.joined.wait(), timeout=_CONNECT_TIMEOUT)
         assert ns.join_record[-1][0] == new_sid, "循环外异常后必须仍能入房（重连任务不得死亡）"
+        # 自证：注入的 headers 失败确实被消费、且 headers 被多次求值（不是一次性缓存）
+        assert auth.fail_next_headers == 0, "注入的 headers 失败未被消费（用例未覆盖 OSError 路径）"
+        assert auth.header_calls >= 2, "headers 必须随每次连接尝试重新求值"
     finally:
         await agent.disconnect()
 
@@ -554,5 +557,7 @@ def test_sync_reconnect_headers_loop_external_error_self_heals(
         )
         assert provider.accepted[-1] == _TOKEN_B
         assert ns.join_event.wait(timeout=_CONNECT_TIMEOUT), "循环外异常后必须仍能入房"
+        assert auth.fail_next_headers == 0, "注入的 headers 失败未被消费（用例未覆盖 OSError 路径）"
+        assert auth.header_calls >= 2, "headers 必须随每次连接尝试重新求值"
     finally:
         agent.disconnect()

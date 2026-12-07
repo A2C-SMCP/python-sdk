@@ -7,7 +7,9 @@
 - ``**kwargs`` 末尾保持覆盖优先：调用方显式传 ``auth=`` / ``headers=`` 时**不**走 provider
   （``connect_to_server`` 不再急切调用 provider —— 行为变化，由本文件钉住）；
 - ``auth=None`` 原样传给 socketio；
-- provider 异常在连接期**原生透传**（不包装、不吞）；断言不依赖具体版本的上游文案。
+- **循环外**（首连 / 宿主手工连接）的异常原样透传（不包装）；重连循环内的规整见
+  `tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py`。auth 异常在上游 engineio
+  处理器内的可见性随版本不同（锁定 4.12.3 下可能被吞，见 #318），本文件不断言该层。
 
 真实重连闭环（强校验 token 的服务端）见
 ``tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py``；本文件只钉参数形态。
@@ -173,3 +175,42 @@ async def test_async_first_connect_provider_exception_surfaces_raw(monkeypatch: 
     with pytest.raises(_Boom, match="signer unavailable"):
         await agent.connect_to_server(_URL)
     assert reached["connect"] == 1
+
+
+@pytest.mark.parametrize("client_kind", ["sync", "async"])
+def test_foreign_exception_outside_reconnect_loop_propagates_raw(
+    monkeypatch: pytest.MonkeyPatch, client_kind: str,
+) -> None:
+    """**非重连循环**（首连 / 宿主手工连接）的循环外异常必须原生透传——不得被规整成 ConnectionError.
+
+    锁定 engineio 下 auth 异常在处理器内被吞、headers/provider 的首连异常才经本路径；此用例直接替换
+    上游 ``connect`` 抛裸 ``OSError``，钉住 ``if loop_error is None: raise`` 分支。
+    """
+
+    import a2c_smcp.agent.client as async_mod
+    import a2c_smcp.agent.sync_client as sync_mod
+
+    if client_kind == "sync":
+
+        def _boom(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise OSError("non-loop foreign error")
+
+        monkeypatch.setattr(sync_mod.Client, "connect", _boom)
+        agent_s = sync_mod.SMCPAgentClient(auth_provider=_CountingAuth())
+        with pytest.raises(OSError, match="non-loop foreign error"):
+            agent_s.connect_to_server(_URL)
+    else:
+
+        async def _aboom(self: Any, *args: Any, **kwargs: Any) -> None:
+            raise OSError("non-loop foreign error")
+
+        monkeypatch.setattr(async_mod.AsyncClient, "connect", _aboom)
+
+        async def _run() -> None:
+            agent_a = async_mod.AsyncSMCPAgentClient(auth_provider=_CountingAuth())
+            with pytest.raises(OSError, match="non-loop foreign error"):
+                await agent_a.connect_to_server(_URL)
+
+        import asyncio
+
+        asyncio.run(_run())

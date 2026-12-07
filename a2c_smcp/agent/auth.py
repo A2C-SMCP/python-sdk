@@ -47,9 +47,12 @@ class AgentAuthProvider(ABC):
 
         **#316 契约**：SDK 以 bound method 把它交给 python-socketio，在**每次成功建立 Engine.IO 连接**
         （namespace CONNECT 之前）时求值——必须返回**当前可用**凭据（token 过期后能拿到新值），并在自动重连
-        循环里被反复调用（自带缓存 / 超时，勿无界阻塞）。异常在首连路径原样冒出、在重连循环内被规整为
-        socketio ``ConnectionError`` 以继续有界重试；消息中不得内嵌 token / secret。调用线程：sync 首连在
-        宿主线程、自动重连在 socketio 重连后台线程；async 恒在事件循环内。
+        循环里被反复调用（自带缓存 / 超时，勿无界阻塞）。**异常可见性依赖上游版本**：锁定 engineio
+        4.12.3 下该 callable 在建链处理器内求值，异常可能被上游吞掉并表现为通用 socketio
+        ``ConnectionError``（首连约 1s 超时后）；#318 升级后处理器异常改重抛。自动重连循环内，到达 SDK
+        连接路径的 provider / 循环外异常会被规整为 socketio ``ConnectionError`` 以继续有界重试；
+        消息中不得内嵌 token / secret。调用线程：sync 首连在宿主线程、自动重连在 socketio 重连后台线程；
+        async 恒在事件循环内。
         Called on every established Engine.IO connection (and repeatedly during auto-reconnect); must return
         fresh credentials, be thread-safe and never embed secrets in raised errors.
 
