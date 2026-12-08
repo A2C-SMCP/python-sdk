@@ -27,9 +27,11 @@ All classes and methods use Google style docstrings (bilingual: Chinese and Engl
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import threading
+import traceback
 import weakref
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -152,7 +154,9 @@ from a2c_smcp.computer.skills.refresh import (
     SkillServerOutcomeKind,
     SkillServerRefresh,
     build_report,
+    sanitize_refresh_message,
     server_outcome_from_enumeration,
+    truncate_refresh_message,
     unavailable_result,
 )
 from a2c_smcp.computer.skills.staging import StageMcpSkillsResult, stage_mcp_skills_ex
@@ -164,7 +168,7 @@ from a2c_smcp.utils.cancellation import restores_cancellation
 from a2c_smcp.utils.diagnostics import exception_text
 from a2c_smcp.utils.env import env_truthy
 from a2c_smcp.utils.env_segment import raise_on_env_name_collisions
-from a2c_smcp.utils.git_url import sanitize_text_for_diagnostics
+from a2c_smcp.utils.git_url import redact_git_urls_in_text, sanitize_text_for_diagnostics
 from a2c_smcp.utils.logger import get_logger, truncate
 from a2c_smcp.utils.window_uri import is_window_uri
 
@@ -1392,13 +1396,16 @@ class Computer(BaseComputer[PromptSession]):
         self,
         before: Mapping[str, tuple[A2CSkillRef, bool]],
         after: Mapping[str, tuple[A2CSkillRef, bool]],
-    ) -> tuple[list[str], list[str], list[str]]:
-        """rust 同款差分（新活跃 / ref 变化且活跃 / 活跃→孤儿 / 移除），仅异常降级报告用。
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """rust 同款差分（新活跃 / ref 变化且活跃 / 移除 / 活跃→孤儿 / 孤儿→活跃恢复）。
 
-        孤儿→活跃的恢复不计入 ``registered``（与 rust 一致；真实变化由 ``registry_changed`` 反映）。
+        仅异常降级报告用。``recovered``（孤儿→活跃）单独返回：staging 语义下恢复也算本轮注册，
+        异常路径必须把「技能已重新可见」计入 ``changed``（否则漏发 ``server:update_skills``）。
         """
         registered: list[str] = []
+        removed: list[str] = []
         orphaned: list[str] = []
+        recovered: list[str] = []
         for name, (ref, is_orphan) in after.items():
             previous = before.get(name)
             if previous is None:
@@ -1410,8 +1417,10 @@ class Computer(BaseComputer[PromptSession]):
                 registered.append(name)
             if is_orphan and not old_orphan:
                 orphaned.append(name)
+            if old_orphan and not is_orphan:
+                recovered.append(name)
         removed = [name for name in before if name not in after]
-        return sorted(registered), sorted(removed), sorted(orphaned)
+        return sorted(registered), sorted(removed), sorted(orphaned), sorted(recovered)
 
     def _active_mcp_skill_count(self, scopes: set[str] | None) -> int:
         """作用域内活跃（非孤儿）mcp refs 数——报告 status 的活跃集合判据。"""
@@ -1423,15 +1432,42 @@ class Computer(BaseComputer[PromptSession]):
                 count += 1
         return count
 
-    def _manager_usable_client_state(self, manager: object, bundle_id: str) -> bool | None:
-        """三态可用性探针：True/False，manager 不提供该面 → None（不得据此判 INACTIVE）。"""
+    def _probe_usable_client(self, manager: object, bundle_id: str) -> tuple[bool | None, bool]:
+        """探测 manager 的 ``has_usable_client`` 面 / Probe the manager's usability surface.
+
+        Returns:
+            ``(usable, probe_error)``：
+            - ``usable`` True/False：探针给出明确结论；
+            - ``usable`` None：manager **无该面**，或该面是 async（无法同步判定）；
+            - ``probe_error`` True：探针抛异常或是 async 面——与「无该面」分开，调用方须**保守跳过**
+              孤儿标记（不得把探针故障/不可判定当成确认断开）。
+        """
         checker = getattr(manager, "has_usable_client", None)
         if not callable(checker):
-            return None
+            return None, False
         try:
-            return bool(checker(bundle_id))
-        except Exception:  # pragma: no cover — 防御性
-            return None
+            result = checker(bundle_id)
+        except Exception as exc:  # pragma: no cover — 防御性
+            logger.warning(
+                "has_usable_client probe failed for bundle_id=%r; skip orphan decision: %s",
+                bundle_id,
+                sanitize_refresh_message(exception_text(exc)),
+            )
+            return None, True
+        if inspect.isawaitable(result):
+            # 第三方 manager 的 async 探针：不得 ``bool(coroutine)``（恒真且会留下未 await 警告）。
+            if inspect.iscoroutine(result):
+                result.close()
+            logger.warning(
+                "has_usable_client is async for bundle_id=%r; skip orphan decision", bundle_id
+            )
+            return None, True
+        return bool(result), False
+
+    def _manager_usable_client_state(self, manager: object, bundle_id: str) -> bool | None:
+        """三态可用性探针：True/False；无该面、async 面或探针异常 → None（不得据此判 INACTIVE）。"""
+        usable, _probe_error = self._probe_usable_client(manager, bundle_id)
+        return usable
 
     async def _arefresh_mcp_skills_locked(
         self,
@@ -1627,6 +1663,7 @@ class Computer(BaseComputer[PromptSession]):
                     report = self._build_legacy_skill_report(
                         manager=manager,
                         scopes=scopes,
+                        listing=active_listing,
                         result=result,
                         revision_before=revision_before,
                         orphaned=legacy_orphaned,
@@ -1642,14 +1679,25 @@ class Computer(BaseComputer[PromptSession]):
             if not want_report:
                 # 内部轮次保持原样抛出：后台 loop 依此把失败 scope 并回 pending（Y9）。
                 raise
-            logger.error("MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s", e, exc_info=True)
+            # #263：`exc_info=True` 的 traceback 无法脱敏 → 先脱敏（exception_text）再附净化后的
+            # traceback 文本。logger 自身不得再展开原始 traceback。
+            logger.error(
+                "MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s\n%s",
+                sanitize_refresh_message(exception_text(e)),
+                sanitize_text_for_diagnostics(
+                    redact_git_urls_in_text(
+                        "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                    )
+                ),
+            )
             after = self._mcp_ref_snapshot(scopes)
-            # 部分注册/变更用快照差分补（staging 中途异常时没有 StageMcpSkillsResult 可读）；
+            # 部分注册/复活/变更用快照差分补（staging 中途异常时没有 StageMcpSkillsResult 可读）；
             # 移除/孤儿只认本轮显式记账——并发生命周期回调的翻转不得归因给这次刷新。
-            registered, _removed_diff, _orphaned_diff = self._diff_mcp_snapshots(before, after)
+            registered, _removed_diff, _orphaned_diff, recovered = self._diff_mcp_snapshots(before, after)
             removed = sorted(name for names in removed_by_source.values() for name in names)
             orphaned = sorted(name for names in orphaned_by_source.values() for name in names)
-            changed = bool(registered or removed or orphaned)
+            # 孤儿→活跃恢复也是真实变更（技能重新可见），必须计入 changed 触发 update_skills。
+            changed = bool(registered or removed or orphaned or recovered)
             if self.mcp_manager is not manager:
                 status = SkillRefreshStatus.SUPERSEDED
             elif changed:
@@ -1665,12 +1713,11 @@ class Computer(BaseComputer[PromptSession]):
                     scope=scope,
                     bundle_id=scoped_bundle,
                     status=status,
-                    skills_registered=tuple(registered),
+                    skills_registered=tuple(sorted(set(registered) | set(recovered))),
                     skills_removed=tuple(removed),
                     skills_orphaned=tuple(orphaned),
                     registry_changed=changed,
-                    # exception_text 已完成脱敏；此处只按宿主文案上限截断。
-                    error=truncate(exception_text(e), max_len=300),
+                    error=sanitize_refresh_message(exception_text(e)),
                 ),
             )
 
@@ -1719,18 +1766,7 @@ class Computer(BaseComputer[PromptSession]):
                     outcome=SkillServerOutcome(SkillServerOutcomeKind.INACTIVE),
                 )
 
-        failures_by_bid: dict[str, tuple[SkillMaterializationFailure, ...]] = {}
-        for bid, failures in result.failed_by_source.items():
-            failures_by_bid[bid] = tuple(
-                SkillMaterializationFailure(
-                    bundle_id=bid,
-                    # skill:// URI 是定位字段：只做字符级净化 + 截断；不跑 git URL 脱敏（会整段遮蔽）。
-                    uri=truncate(sanitize_text_for_diagnostics(uri), max_len=300),
-                    # staging 已在记录点单次脱敏；此处只截断，避免二次脱敏吞标点。
-                    message=truncate(message, max_len=300),
-                )
-                for uri, message in failures
-            )
+        failures_by_bid = self._materialization_failures_by_bid(result)
 
         for bid, row in list(rows.items()):
             outcome = row.outcome
@@ -1754,16 +1790,39 @@ class Computer(BaseComputer[PromptSession]):
         )
         return replace(report, status=SkillRefreshStatus.SUPERSEDED) if manager_swapped else report
 
+    def _materialization_failures_by_bid(
+        self, result: StageMcpSkillsResult
+    ) -> dict[str, tuple[SkillMaterializationFailure, ...]]:
+        """按 bundle 归因的物化失败明细（URI 字符级净化、统一上限截断）。"""
+        out: dict[str, tuple[SkillMaterializationFailure, ...]] = {}
+        for bid, failures in result.failed_by_source.items():
+            out[bid] = tuple(
+                SkillMaterializationFailure(
+                    bundle_id=bid,
+                    # skill:// URI 是定位字段：只做字符级净化 + 截断；不跑 git URL 脱敏（会整段遮蔽）。
+                    uri=truncate_refresh_message(sanitize_text_for_diagnostics(uri)),
+                    # staging 已在记录点单次脱敏；此处只截断，避免二次脱敏吞标点。
+                    message=truncate_refresh_message(message),
+                )
+                for uri, message in failures
+            )
+        return out
+
     def _build_legacy_skill_report(
         self,
         *,
         manager: object,
         scopes: set[str] | None,
+        listing: SkillResourceEnumeration,
         result: StageMcpSkillsResult,
         revision_before: int,
         orphaned: Sequence[str],
     ) -> SkillRefreshResult:
-        """旧式 duck-typed manager 的降级报告：无 per-source 明细，按活跃集合报成功状态。"""
+        """旧式 duck-typed manager 的降级报告：无 per-source 枚举状态，但有 staging 失败明细。
+
+        用 ``registered_by_source`` + ``failed_by_source`` 合成 per-source 行（枚举结论未知 → SUCCESS +
+        materialization_failures），使物化失败至少报 ``PARTIAL_SUCCESS``，不冒充完整成功。
+        """
         scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
         bundle_id = None if scopes is None else next(iter(scopes), None)
         changed = self._skill_registry.revision != revision_before
@@ -1773,6 +1832,50 @@ class Computer(BaseComputer[PromptSession]):
                 bundle_id=bundle_id,
                 status=SkillRefreshStatus.SUPERSEDED,
                 skills_registered=tuple(sorted(result.registered)),
+                registry_changed=changed,
+            )
+        resources_by_bid = Counter(bid for bid, _resource in listing.pairs)
+        failures_by_bid = self._materialization_failures_by_bid(result)
+        bids = sorted(set(result.registered_by_source) | set(failures_by_bid))
+        rows = [
+            SkillServerRefresh(
+                bundle_id=bid,
+                outcome=SkillServerOutcome(
+                    SkillServerOutcomeKind.SUCCESS, resources=resources_by_bid.get(bid, 0)
+                ),
+                skills_registered=tuple(sorted(result.registered_by_source.get(bid, ()))),
+                materialization_failures=failures_by_bid.get(bid, ()),
+            )
+            for bid in bids
+        ]
+        if rows:
+            report = build_report(
+                scope=scope,
+                bundle_id=bundle_id,
+                servers=rows,
+                active_skill_count=self._active_mcp_skill_count(scopes),
+                registry_changed=changed,
+                skills_orphaned=tuple(sorted(orphaned)),
+            )
+            # 旧式 staging 只给 flat failed_uris（无 per-bundle 明细）：至少不得报完整成功。
+            if (
+                result.failed_uris
+                and not result.failed_by_source
+                and report.status is SkillRefreshStatus.SUCCESS
+            ):
+                report = replace(report, status=SkillRefreshStatus.PARTIAL_SUCCESS)
+            return report
+        if result.failed_uris:
+            return SkillRefreshResult(
+                scope=scope,
+                bundle_id=bundle_id,
+                status=(
+                    SkillRefreshStatus.PARTIAL_SUCCESS
+                    if result.registered
+                    else SkillRefreshStatus.ALL_SERVERS_FAILED
+                ),
+                skills_registered=tuple(sorted(result.registered)),
+                skills_orphaned=tuple(sorted(orphaned)),
                 registry_changed=changed,
             )
         return build_report(
@@ -1796,11 +1899,14 @@ class Computer(BaseComputer[PromptSession]):
         return flipped
 
     def _manager_has_usable_client(self, bundle_id: str) -> bool:
-        """manager 是否仍有该来源的可用 client（回调内只读快照；旧式 fake 无此面 → False）。
+        """生命周期回调用：是否有可用 client（探针异常/async 面 → 保守 True，跳过孤儿标记）。
 
-        委托三态探针，保证生命周期回调与公共刷新使用同一可用性口径。
+        无该面（旧式 fake）→ False，维持既有孤儿语义；明确 False → 确认不可用。
         """
-        return self._manager_usable_client_state(self.mcp_manager, bundle_id) is True
+        usable, probe_error = self._probe_usable_client(self.mcp_manager, bundle_id)
+        if probe_error:
+            return True
+        return usable is True
 
     def _on_mcp_client_lifecycle(self, bundle_id: str, event: str) -> None:
         """manager 生命周期回调（同步、无 await、无锁；异常不外溢，绝不打断状态机）。

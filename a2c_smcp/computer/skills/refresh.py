@@ -14,7 +14,9 @@ SDK-local API（非协议 wire）：协议依据 ``skill.md §5``（安装生命
     - ``SUCCESS`` / ``SUCCESS_EMPTY``：所有被尝试的 source 都给出权威结论（成功列表，或未声明
       ``resources`` capability——「该通道无技能」不是刷新失败），且作用域内活跃集合非空 / 为空。
     - ``PARTIAL_SUCCESS``：≥1 个权威结论 + 失败 / 代际过期 / 单技能物化失败。
-    - ``ALL_SERVERS_FAILED``：所有被尝试的 source 均枚举失败（既有 refs 按协议保留）。
+    - ``ALL_SERVERS_FAILED``：所有被尝试的 source 均失败（枚举失败或会话不可用；既有 refs 按协议保留）。
+      已尝试但会话不可用（``CLIENT_UNAVAILABLE``）按 **failed** 计（对齐 rust-sdk #311）；``INACTIVE`` 行
+      只用于「未尝试的已知来源」与 scoped 确认不可用的早退分支。
     - ``UNAVAILABLE``：停机 / manager / SKILL Home 未就绪 / 非法 bundle_id。
     - ``SUPERSEDED``：结果因代际过期被丢弃，或「无成功明细但 registry 仍有活跃 ref」的不完整结果。
 
@@ -120,9 +122,14 @@ class SkillRefreshResult:
     error: str | None = None
 
 
+def truncate_refresh_message(text: str, *, limit: int = _REFRESH_MESSAGE_LIMIT) -> str:
+    """已脱敏文案的宿主上限截断（与 :func:`sanitize_refresh_message` 共用同一 limit）。"""
+    return truncate(text, max_len=limit)
+
+
 def sanitize_refresh_message(text: str, *, limit: int = _REFRESH_MESSAGE_LIMIT) -> str:
     """宿主可见错误文案的单一脱敏出口（先脱敏后截断；截断不得先于脱敏）。"""
-    return truncate(sanitize_text_for_diagnostics(redact_git_urls_in_text(text)), max_len=limit)
+    return truncate_refresh_message(sanitize_text_for_diagnostics(redact_git_urls_in_text(text)), limit=limit)
 
 
 def server_outcome_from_enumeration(
@@ -131,18 +138,17 @@ def server_outcome_from_enumeration(
     resources: int = 0,
     error: str | None = None,
 ) -> SkillServerOutcome:
-    """枚举结论 → 报告行结论（见模块 docstring 的状态口径）。"""
+    """枚举结论 → 报告行结论（见模块 docstring 的状态口径）。
+
+    ``CLIENT_UNAVAILABLE`` = **已尝试但会话不可用**：按 rust-sdk #311 视为失败（不是
+    ``INACTIVE``——否则会和「未尝试的已知来源」混淆，并让整体误报成功）。``INACTIVE`` 行只由
+    scoped 确认不可用早退与全量未尝试的 known source 构造。
+    """
     if status is SkillEnumerationStatus.OK:
         return SkillServerOutcome(SkillServerOutcomeKind.SUCCESS, resources=resources)
     if status is SkillEnumerationStatus.UNSUPPORTED_CAPABILITY:
         return SkillServerOutcome(
             SkillServerOutcomeKind.NO_RESOURCES_CAPABILITY,
-            message=sanitize_refresh_message(error) if error else None,
-        )
-    if status is SkillEnumerationStatus.CLIENT_UNAVAILABLE:
-        # 确认不可用（stop/remove/transport dead）——不是「枚举失败」；A 已按 source 标孤儿。
-        return SkillServerOutcome(
-            SkillServerOutcomeKind.INACTIVE,
             message=sanitize_refresh_message(error) if error else None,
         )
     return SkillServerOutcome(

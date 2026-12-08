@@ -284,18 +284,25 @@ blob_handle = base64url( msgpack({
   `NO_RESOURCES_CAPABILITY` / `INACTIVE` / `FAILED(message)` / `SUPERSEDED`；`skills_registered` 取 staging
   语义（刷新成功即列入，含无变化 update；真实变化看 `registry_changed`）、`skills_removed`（成功全量列表
   缺席 → unregister）、`skills_orphaned`（确认断开翻转为孤儿）、`materialization_failures`（bundle/URI/短因由）。
-  全量轮为 registry 有 mcp refs 但已不活跃/未枚举的来源补 `INACTIVE` 行（rust `known_sources` 同款）。
+  **`CLIENT_UNAVAILABLE`（已尝试但会话不可用）映射 `FAILED`**（对齐 rust；不与「未尝试」混淆、不让整体
+  误报成功）；`INACTIVE` 行只由 scoped 确认不可用早退与全量未尝试的 known source（rust `known_sources`）构造。
 - **定向不可用**：bundle 无可用 client → 不枚举、按精确 source 标孤儿（文件保留）并清该源 discovered/
   failed/force/lazy-notify 状态；报告 `INACTIVE` + `SUCCESS_EMPTY`（对齐 rust scoped 分支）。无翻转的
   重复调用 `registry_changed=False`，不重复发通知。
 - **代际 / 并发**：`_guard` 复核 `(client, generation)` 与 manager 身份；staging 拒绝的 source 与轮后
   guard 失配的 source → `SUPERSEDED`（不注册、不复活、不删旧包）；`attach_mcp_manager` 换代后整轮报告
   `SUPERSEDED`。两个公共调用串行（enumerate 最大并发 1）；取消释放锁、已提交部分保留，下一轮收敛。
-- **异常 / 降级**：整轮异常（非 `CancelledError`）→ 本轮有显式变更 `PARTIAL_SUCCESS`，否则
-  `ALL_SERVERS_FAILED`（manager 已换代 → `SUPERSEDED`）；`error` = `exception_text` 脱敏后按宿主文案上限
-  截断。异常路径的**注册**字段用轮前/轮后快照差分补（staging 中途异常时没有 staging 结果），**移除/孤儿**
-  只认本轮显式记账——并发生命周期回调的翻转不归因给这次刷新。旧式 duck-typed manager（无详细枚举面）→
-  `servers=()`，按活跃集合报 `SUCCESS` / `SUCCESS_EMPTY`，绝不误报 `SUPERSEDED`。
+- **异常 / 降级**：整轮异常（非 `CancelledError`）→ 本轮有显式变更（含**孤儿→活跃恢复**）则
+  `PARTIAL_SUCCESS`，否则 `ALL_SERVERS_FAILED`（manager 已换代 → `SUPERSEDED`）；恢复也是集合变化，
+  必须计入 `registry_changed` 以补发 `server:update_skills`。`error` 走 `sanitize_refresh_message`
+  （脱敏 + 统一上限截断），错误日志按 #263 先脱敏再附净化 traceback。异常路径的**注册/恢复**字段用
+  轮前/轮后快照差分补（staging 中途异常时没有 staging 结果），**移除/孤儿**只认本轮显式记账——并发
+  生命周期回调的翻转不归因给这次刷新。旧式 duck-typed manager（无详细枚举面）用 staging 的
+  `registered_by_source` / `failed_by_source` 合成 per-source 行：物化失败报 `PARTIAL_SUCCESS`，无失败
+  时按活跃集合报 `SUCCESS` / `SUCCESS_EMPTY`，绝不误报 `SUPERSEDED`。
+- **可用性探针边界**：`has_usable_client` 无该面 / 返回 awaitable（第三方 async 探针）→ 不可同步判定
+  （`None`）；探针**抛异常**与「无该面」分开处理——生命周期回调保守跳过孤儿标记（记录警告），对外报告
+  仍只在明确 `False` 时判 INACTIVE/孤儿。
 - **与后台 pending 的关系**：公共轮只结算本轮注册表变更，不吞并调用前已置脏的 lifecycle pending；
   公共轮后可能再枚举一次（单飞保证不并发，通知经去抖合并，无重复 wire）。
 - **与 rust #311 的差异**：状态口径一致；**行为**差异在 A——Python 对能力缺失保留既有 refs（协议

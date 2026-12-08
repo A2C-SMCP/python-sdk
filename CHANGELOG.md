@@ -930,14 +930,18 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   含 URI 与已脱敏短因由）。仅覆盖 `mcp:` 源；user / marketplace 不动。与后台生命周期刷新共用单飞锁
   （串行），集合变化时经既有 debouncer 发 `server:update_skills`。
 - **状态口径**（与 rust-sdk PR #311 一致）：`NO_RESOURCES_CAPABILITY` 计为 completed（「该 source 无 SKILL
-  通道」不是刷新失败；per-server 仍如实区分）；枚举失败按 `Failed` 计入整体失败；单技能物化失败 →
-  部分成功；「无成功明细但仍有活跃 ref」→ `SUPERSEDED`（不误报成功空集）。定向刷新已确认不可用的
-  bundle → **不枚举**，既有技能按精确 source 标孤儿（文件保留），返回 `INACTIVE` + `SUCCESS_EMPTY`。
-  **行为差异在 A**：Python 按协议 @be080ac 对能力缺失保留既有 refs（rust #311 会移除），B 不改该行为。
-- **降级与取消**：旧式 duck-typed manager（无详细枚举面）返回无 per-server 明细的降级报告
-  （SUCCESS / SUCCESS_EMPTY），不误报 SUPERSEDED；整轮异常（非取消）降级为 PARTIAL_SUCCESS /
-  ALL_SERVERS_FAILED 并附 `exception_text` 脱敏错误；`CancelledError` 原样传播——锁释放、已提交部分保留，
-  下一轮按成功全量列表收敛。公共 API 不加隐藏超时（调用方可自行 `asyncio.wait_for`）。
+  通道」不是刷新失败；per-server 仍如实区分）；枚举失败与**已尝试但会话不可用**（`CLIENT_UNAVAILABLE`）
+  按 `Failed` 计入整体失败；单技能物化失败 → 部分成功；「无成功明细但仍有活跃 ref」→ `SUPERSEDED`
+  （不误报成功空集）。定向刷新**确认不可用**的 bundle → **不枚举**，既有技能按精确 source 标孤儿
+  （文件保留），返回 `INACTIVE` + `SUCCESS_EMPTY`；`INACTIVE` 行只用于该 scoped 分支与全量未尝试的已知
+  来源。**行为差异在 A**：Python 按协议 @be080ac 对能力缺失保留既有 refs（rust #311 会移除），B 不改该行为。
+- **降级与取消**：旧式 duck-typed manager（无详细枚举面）用 staging 的 `registered_by_source` /
+  `failed_by_source` 合成 per-source 行——物化失败报 `PARTIAL_SUCCESS`，不冒充完整成功；无失败时仍按
+  活跃集合报 SUCCESS / SUCCESS_EMPTY，不误报 SUPERSEDED。整轮异常（非取消）降级为 PARTIAL_SUCCESS /
+  ALL_SERVERS_FAILED；**孤儿→活跃恢复计入 `registry_changed`**（技能已重新可见，必须补发
+  `server:update_skills`）；`error` 统一 `sanitize_refresh_message`（脱敏 + 统一上限截断），错误日志按
+  #263 先脱敏再附净化 traceback。`CancelledError` 原样传播——锁释放、已提交部分保留，下一轮按成功全量
+  列表收敛；物化阶段取消也会清理 `.staging-*`。公共 API 不加隐藏超时（调用方可自行 `asyncio.wait_for`）。
 - **类型面**：`a2c_smcp.computer` 与 `a2c_smcp.computer.skills` 导出 `SkillRefreshResult` /
   `SkillRefreshStatus` / `SkillRefreshScope` / `SkillServerRefresh` / `SkillServerOutcome` /
   `SkillServerOutcomeKind` / `SkillMaterializationFailure`。staging 结果新增 `failed_by_source`

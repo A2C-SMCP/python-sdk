@@ -670,7 +670,8 @@ async def test_legacy_manager_degraded_report(tmp_path: Path) -> None:
 
     report = await comp.arefresh_mcp_skills()
     assert report.status is SkillRefreshStatus.SUCCESS
-    assert report.servers == ()
+    assert [row.bundle_id for row in report.servers] == ["a"]
+    assert report.servers[0].outcome.kind is SkillServerOutcomeKind.SUCCESS
     assert report.skills_registered == ("mcp:a:demo",)
     assert report.registry_changed is True
     assert legacy.calls == [None]
@@ -679,6 +680,28 @@ async def test_legacy_manager_degraded_report(tmp_path: Path) -> None:
     comp.mcp_manager = empty  # type: ignore[assignment]
     report = await comp.arefresh_mcp_skills()
     assert report.status is SkillRefreshStatus.SUCCESS_EMPTY
+
+
+@pytest.mark.asyncio
+async def test_legacy_manager_reports_materialization_failure(tmp_path: Path) -> None:
+    """旧式 manager 也不得把物化失败冒充完整成功：合成 per-source 行 → PARTIAL_SUCCESS。"""
+    comp = _computer(tmp_path)
+    good = _mounted("skill://a/good", tmp_path / "src-good", "good")
+    broken = Resource(
+        uri="skill://a/broken",
+        name="broken",
+        _meta={"source": "mounted", "mount_dir": str(tmp_path / "missing")},
+    )
+    legacy = _LegacyManager([("a", good), ("a", broken)])
+    comp.mcp_manager = legacy  # type: ignore[assignment]
+
+    report = await comp.arefresh_mcp_skills()
+    assert report.status is SkillRefreshStatus.PARTIAL_SUCCESS
+    assert report.skills_registered == ("mcp:a:good",)
+    failure = report.servers[0].materialization_failures[0]
+    assert failure.bundle_id == "a"
+    assert failure.uri == "skill://a/broken"
+    assert failure.message
 
 
 def test_public_result_is_exported_from_host_surface() -> None:
@@ -770,9 +793,10 @@ async def test_client_unavailable_same_token_fallback_orphans(tmp_path: Path) ->
     comp._skill_discovered_tokens["b"] = token
 
     report = await comp.arefresh_mcp_skills()
-    assert report.status is SkillRefreshStatus.SUCCESS_EMPTY
+    # 已尝试但会话不可用按 rust 视为 failed（不是 INACTIVE 成功族）。
+    assert report.status is SkillRefreshStatus.ALL_SERVERS_FAILED
     row = report.servers[0]
-    assert row.outcome.kind is SkillServerOutcomeKind.INACTIVE
+    assert row.outcome.kind is SkillServerOutcomeKind.FAILED
     assert row.skills_orphaned == ("mcp:b:kept",)
     assert report.skills_orphaned == ("mcp:b:kept",)
     assert comp.skill_registry.is_orphan("mcp:b:kept") is True
@@ -848,3 +872,177 @@ async def test_exception_path_does_not_attribute_concurrent_lifecycle_orphan(
     assert report.registry_changed is False
     assert report.skills_orphaned == ()
     assert comp.skill_registry.is_orphan("mcp:b:kept") is True
+
+
+# ── 二审回归锁（PR #324）────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_exception_path_counts_orphan_recovery_as_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """孤儿→活跃恢复也是集合变化：异常路径必须计入 changed 并发 update_skills。"""
+    comp = _computer(tmp_path)
+    mgr = _RefreshManager()
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    _seed_ref(comp, name="mcp:a:back", source="mcp:a", uri="skill://a/back")
+    comp.skill_registry.mark_orphan("mcp:a:back")
+    notified = _spy_notify(comp, monkeypatch)
+
+    async def _recover_then_boom(manager: Any, registry: Any, home: Any, *, listing: Any, source_guard: Any) -> Any:
+        assert registry.recover("mcp:a:back") is True
+        raise RuntimeError("boom after recovery")
+
+    monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", _recover_then_boom)
+    report = await comp.arefresh_mcp_skills()
+
+    assert report.status is SkillRefreshStatus.PARTIAL_SUCCESS
+    assert report.registry_changed is True
+    assert "mcp:a:back" in report.skills_registered
+    assert notified, "复活后抛异常也必须补发 update_skills"
+
+
+@pytest.mark.asyncio
+async def test_client_unavailable_with_success_is_partial(tmp_path: Path) -> None:
+    """[SUCCESS, CLIENT_UNAVAILABLE] → PARTIAL_SUCCESS（会话不可用按 failed，不是 INACTIVE）。"""
+    comp = _computer(tmp_path)
+    mgr = _RefreshManager()
+    mgr.set_source("a", pairs=[_mounted("skill://a/demo", tmp_path / "src-a")], token=(object(), 1))
+    mgr.set_source(
+        "b",
+        status=SkillEnumerationStatus.CLIENT_UNAVAILABLE,
+        token=(object(), 1),
+        usable=False,
+        error="client session is not usable",
+    )
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+
+    report = await comp.arefresh_mcp_skills()
+    assert report.status is SkillRefreshStatus.PARTIAL_SUCCESS
+    rows = {row.bundle_id: row for row in report.servers}
+    assert rows["a"].outcome.kind is SkillServerOutcomeKind.SUCCESS
+    assert rows["b"].outcome.kind is SkillServerOutcomeKind.FAILED
+
+
+@pytest.mark.asyncio
+async def test_shutdown_mid_refresh_superseded_then_unavailable(tmp_path: Path) -> None:
+    comp = _computer(tmp_path)
+    mgr = _RefreshManager()
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    mgr.gate = asyncio.Event()
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+
+    task = asyncio.create_task(comp.arefresh_mcp_skills())
+    await asyncio.wait_for(mgr.started.wait(), timeout=2)
+    await comp.shutdown()
+    mgr.gate.set()
+    report = await asyncio.wait_for(task, timeout=2)
+
+    assert report.status is SkillRefreshStatus.SUPERSEDED, "停机中途在途轮 → 代际作废"
+    assert (await comp.arefresh_mcp_skills()).status is SkillRefreshStatus.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_usable_probe_exception_skips_orphan(tmp_path: Path) -> None:
+    """探针抛异常 ≠ 确认不可用：不得走 scoped 孤儿早退。"""
+
+    class _ProbeErrorManager(_RefreshManager):
+        def has_usable_client(self, bundle_id: str) -> bool:
+            raise RuntimeError("probe down")
+
+    comp = _computer(tmp_path)
+    mgr = _ProbeErrorManager()
+    mgr.set_source(
+        "a", status=SkillEnumerationStatus.ENUMERATION_ERROR, token=(object(), 1), error="boom"
+    )
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    _seed_ref(comp, name="mcp:a:kept", source="mcp:a", uri="skill://a/kept")
+
+    report = await comp.arefresh_mcp_skills_for("a")
+    assert comp.skill_registry.is_orphan("mcp:a:kept") is False, "探针故障不得标孤儿"
+    assert comp.skill_registry.resolve("mcp:a:kept") is not None
+    assert report.status is SkillRefreshStatus.ALL_SERVERS_FAILED
+
+    # 生命周期回调同样保守：探针异常 ≠ 确认断开 → 不标孤儿。
+    comp._on_mcp_client_lifecycle("a", "stopped")
+    assert comp.skill_registry.is_orphan("mcp:a:kept") is False
+
+
+@pytest.mark.asyncio
+async def test_async_usable_probe_not_coerced_and_skips_orphan(tmp_path: Path) -> None:
+    """第三方 async 探针：不得 bool(coroutine)；不可判定 → 不标孤儿、不报 never-awaited。"""
+
+    class _AsyncProbeManager(_RefreshManager):
+        async def has_usable_client(self, bundle_id: str) -> bool:  # type: ignore[override]
+            return True
+
+    comp = _computer(tmp_path)
+    mgr = _AsyncProbeManager()
+    mgr.set_source(
+        "a", status=SkillEnumerationStatus.ENUMERATION_ERROR, token=(object(), 1), error="boom"
+    )
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    _seed_ref(comp, name="mcp:a:kept", source="mcp:a", uri="skill://a/kept")
+
+    report = await comp.arefresh_mcp_skills_for("a")
+    assert comp.skill_registry.is_orphan("mcp:a:kept") is False
+    assert report.status is SkillRefreshStatus.ALL_SERVERS_FAILED
+
+
+@pytest.mark.asyncio
+async def test_exception_error_redacts_validation_and_scp_like(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import BaseModel, ValidationError
+
+    class _M(BaseModel):
+        x: int
+
+    try:
+        _M(x="https://alice:s3cret@host/repo")
+    except ValidationError as exc:
+        validation_exc: Exception = exc
+    else:  # pragma: no cover
+        raise AssertionError("expected ValidationError")
+
+    async def _raise(exc: Exception, *args: Any, **kwargs: Any) -> Any:
+        raise exc
+
+    comp = _computer(tmp_path)
+    mgr = _RefreshManager()
+    mgr.set_source("a", pairs=[], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+
+    monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", lambda *a, **k: _raise(validation_exc))
+    report = await comp.arefresh_mcp_skills()
+    assert report.error is not None
+    assert "s3cret" not in report.error, "ValidationError 不得回显 input_value"
+
+    scp_exc = RuntimeError("git clone failed: alice:s3cret@host:repo.git")
+    monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", lambda *a, **k: _raise(scp_exc))
+    report = await comp.arefresh_mcp_skills()
+    assert report.error is not None
+    assert "s3cret" not in report.error, "scp-like 凭据必须脱敏"
+
+
+def test_refresh_result_is_frozen_and_json_serializable() -> None:
+    import dataclasses
+    import json
+
+    result = SkillRefreshResult(
+        scope=SkillRefreshScope.ALL,
+        status=SkillRefreshStatus.SUCCESS,
+        servers=(
+            SkillServerRefresh(
+                bundle_id="a",
+                outcome=SkillServerOutcome(SkillServerOutcomeKind.SUCCESS, resources=1),
+                skills_registered=("mcp:a:demo",),
+            ),
+        ),
+        skills_registered=("mcp:a:demo",),
+        registry_changed=True,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.status = SkillRefreshStatus.SUCCESS_EMPTY  # type: ignore[misc]
+    payload = json.dumps(dataclasses.asdict(result))
+    assert '"success"' in payload
+    assert "mcp:a:demo" in payload
