@@ -2494,6 +2494,7 @@ async def test_stage_ex_swap_failure_with_lost_old_version_unregisters(
 
     assert "mcp:srv:my-skill" not in reg, "回滚失败（旧版丢失）必须立即丢弃该 ref"
     assert reg.resolve("mcp:srv:other-skill") is not None, "同 source 其它 ref 不得受影响"
+    assert out.dropped_by_source == {"srv": ["mcp:srv:my-skill"]}, "丢弃 name 须进入结构化结果（报告不遗漏）"
     assert "skill://h/my-skill" in out.failed_uris, "失败仍须计入诊断"
     assert all(Path(ref["path"]).is_dir() for ref in reg.active_refs()), "不得留下 path 缺失的 active ref"
 

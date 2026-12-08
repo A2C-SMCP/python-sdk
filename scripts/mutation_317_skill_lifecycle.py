@@ -57,15 +57,20 @@ _EOF_WRAP = (
     "        )\n"
 )
 
-_HANDLER_BODY = (
-    "        try:\n"
-    "            await self._restage_mcp_skills()\n"
-    "        except Exception as e:  # pragma: no cover\n"
+_HANDLER_HEAD = "        revision_before = self._skill_registry.revision\n"
+_HANDLER_TAIL = (
+    "        except Exception as e:\n"
     '            logger.error(f"SKILL 重物化失败: {e}", exc_info=True)\n'
+    "            # 异常轮可能已产生**部分** registry 变更（staging 中途异常）→ 补发通知，与后台 loop 同口径。\n"
+    "            if self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:\n"
+    "                self._skill_debouncer.mark_dirty()\n"
 )
 
+_HANDLER_BODY = _HANDLER_HEAD + "        try:\n            await self._restage_mcp_skills()\n" + _HANDLER_TAIL
+
 _UNION_SHORTCUT = (
-    "        try:\n"
+    _HANDLER_HEAD
+    + "        try:\n"
     "            if self.mcp_manager is not None:\n"
     "                _pairs = await self.mcp_manager.list_skill_resources()\n"
     "                _listed = {str(_res.uri) for _srv, _res in _pairs}\n"
@@ -76,9 +81,7 @@ _UNION_SHORTCUT = (
     "                }\n"
     "                if _listed == _active:\n"
     "                    return\n"
-    "            await self._restage_mcp_skills()\n"
-    "        except Exception as e:  # pragma: no cover\n"
-    '            logger.error(f"SKILL 重物化失败: {e}", exc_info=True)\n'
+    "            await self._restage_mcp_skills()\n" + _HANDLER_TAIL
 )
 
 _STAGING_WORK = '            work = mcp_skill_dir(home, bid, f".staging-{uuid.uuid4().hex}-{leaf}")\n'
@@ -91,7 +94,10 @@ _LOST_OLD_VERSION_LOG = (
     "                safe_exception_text(e),\n"
     "            )\n"
 )
-_DROP_REF = _LOST_OLD_VERSION_LOG + "            registry.unregister(name)\n"
+_DROP_REF = _LOST_OLD_VERSION_LOG + (
+    "            if registry.unregister(name) and dropped_names is not None:\n"
+    "                dropped_names.add(name)\n"
+)
 
 
 @dataclass(frozen=True)
@@ -148,18 +154,20 @@ def _sig_handler(signum: int, _frame: object) -> None:
 
 
 def _classify(proc: subprocess.CompletedProcess[str], tests: tuple[str, ...]) -> tuple[str, str]:
-    """KILLED 判据：**仅** pytest 返回 1（有用例失败）且输出确实列出目标用例失败。
+    """KILLED 判据：**仅** pytest 返回 1（有用例失败）且短摘要确有各目标用例的 ``FAILED`` 行。
 
-    ``returncode != 0`` 不足以证明变异被杀死（解释器缺失 / 收集错误 / 超时都会非 0）；
-    目标用例名出现才说明是**该变异**打红了目标。
+    ``returncode != 0`` 不足以证明变异被杀死（解释器缺失 / 收集错误 / 超时都会非 0）；只要求用例名
+    出现在输出里也不够（收集错误 / setup 阶段 AttributeError 也会带上名字）。``FAILED <node>`` 行
+    才说明目标用例本体真的失败（若变异让用例在断言前就崩，pytest 会把它列为 ERROR 而非 FAILED）。
     """
     out = proc.stdout + proc.stderr
     tail = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
     if proc.returncode == 0:
         return "SURVIVED", tail
     if proc.returncode == 1:
+        failed_lines = [line for line in out.splitlines() if line.startswith("FAILED ")]
         names = [t.rsplit("::", 1)[-1] for t in tests]
-        if all(name in out for name in names):
+        if all(any(name in line for line in failed_lines) for name in names):
             return "KILLED", tail
         return "ERROR(目标用例未失败)", tail
     return f"ERROR(rc={proc.returncode})", tail

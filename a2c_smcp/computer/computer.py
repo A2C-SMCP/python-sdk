@@ -394,7 +394,8 @@ class Computer(BaseComputer[PromptSession]):
         self._tool_refresh_task: asyncio.Task[None] | None = None
         self._tool_refresh_dirty: bool = False
         # #210：资源刷新后台任务句柄 + **按动作**分设的三个脏位。三条路径都含对**同一 MCP 会话**的真实 RPC
-        # （list_windows / list_skill_resources / read_resource），同样不得在接收循环内联执行。
+        # （list_windows / enumerate_skill_resources（旧式回退 list_skill_resources） / read_resource），
+        # 同样不得在接收循环内联执行。
         #   ① ``_windows_list_dirty``   ：window:// 集合比对 → 变则 emit 桌面刷新
         #   ② ``_skills_list_dirty``    ：skill:// 列表通知 → **无条件**全量重刷；wire 通知只认刷新结果的
         #      真实变化（``outcome.notify``），本路径不得额外 mark_dirty（#323）
@@ -1064,7 +1065,8 @@ class Computer(BaseComputer[PromptSession]):
                 except Exception as e:  # pragma: no cover
                     logger.error(f"上报桌面刷新失败: {e}")
             elif uri_str.startswith(_SKILL_URI_PREFIX):
-                # #210：重物化含真实 RPC（list_skill_resources + 每子资源 read_resource）→ 后台调度。
+                # #210：重物化含真实 RPC（enumerate_skill_resources（旧式回退 list_skill_resources）
+                # + 每子资源 read_resource）→ 后台调度。
                 # **不比对集合**（内容级更新时 URI 集合不变），故走独立的 content 动作，见 :meth:`_schedule_resource_refresh`。
                 self._schedule_resource_refresh(skills_content=True)
             else:
@@ -1144,9 +1146,9 @@ class Computer(BaseComputer[PromptSession]):
 
         为何必须离开接收循环 / Why it must leave the receive loop: 本调度点由 :meth:`_on_manager_change`
         触发，而该回调在 MCP ``ClientSession`` 接收循环内被**内联** await —— 在那里 await
-        ``list_windows`` / ``list_skill_resources`` / ``read_resource``（均对同一会话）会自阻塞：响应只能由
-        正阻塞的接收循环读取，接收循环永远读不到（#127 会话级重入死锁；#210 实测该 server 永久失能、
-        连通话一并挂起）。
+        ``list_windows`` / ``enumerate_skill_resources``（旧式回退 ``list_skill_resources``） /
+        ``read_resource``（均对同一会话）会自阻塞：响应只能由正阻塞的接收循环读取，接收循环永远读不到
+        （#127 会话级重入死锁；#210 实测该 server 永久失能、连通话一并挂起）。
 
         三个按**动作**分设的开关 / Per-action switches: ``windows_list`` 走 window:// 集合比对、
         ``skills_list`` 走 skill:// 列表通知的**无条件**全量重刷、``skills_content`` 走**无条件**重物化。
@@ -1177,7 +1179,8 @@ class Computer(BaseComputer[PromptSession]):
         下一次通知连带重做——持续失败且无新通知时不自旋。
 
         锁不变量 / Lock invariant: 资源路径**刻意**只走 manager 的不取锁 API（``list_windows`` /
-        ``list_skill_resources`` / ``read_resource`` 仅做 ``_active_clients`` 快照），而工具路径走
+        ``enumerate_skill_resources``（旧式回退 ``list_skill_resources``） / ``read_resource`` 仅做
+        ``_active_clients`` 快照），而工具路径走
         ``arefresh_tools``（#222 起：自取 ``tool_refresh_lock`` → 状态锁两段，``list_tools`` 在锁外）、
         ``manager.aclose()`` 取状态锁 —— 两者没有共同的持锁窗口，两个后台任务因此**没有锁边**，可安全并发。
         **禁止**把本方法改走持锁的 manager API：「统一」会让资源 RPC 落进状态锁，正是 #222 刚移除的反模式。
@@ -1262,15 +1265,20 @@ class Computer(BaseComputer[PromptSession]):
         做短路：两个 server 共享同一 URI 时，单个 source 的移除/重新声明不改变并集 → 不重刷 →
         陈旧残留或静默缺项。本路径不得再做集合比较。
 
-        ``server:update_skills`` 只由 :meth:`_restage_mcp_skills` 的 ``outcome.notify``（registry 真实
-        变化 / eager force）触发——本方法**不得**额外 ``mark_dirty``（否则无变化通知会变成 wire 噪声）。
+        ``server:update_skills`` 只由 :meth:`_restage_mcp_skills` 的结算（registry 真实变化 / eager
+        force / lazy 超时补发）触发——正常路径**不得**额外 ``mark_dirty``（否则无变化通知会变成 wire
+        噪声）；异常路径按 registry revision 兜底（与 :meth:`_askill_refresh_loop` 的 🟡7 同口径）。
         List change is only an invalidation hint: restage unconditionally; the wire notify stays gated by the
         registry's actual change. No set comparison here — a global URI union is source-blind.
         """
+        revision_before = self._skill_registry.revision
         try:
             await self._restage_mcp_skills()
-        except Exception as e:  # pragma: no cover
+        except Exception as e:
             logger.error(f"SKILL 重物化失败: {e}", exc_info=True)
+            # 异常轮可能已产生**部分** registry 变更（staging 中途异常）→ 补发通知，与后台 loop 同口径。
+            if self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
 
     async def _on_skill_resource_updated(self) -> None:
         """skill:// 资源内容更新 → 重物化 + 去抖器标脏（不比较集合，降低延迟，仿 window ResourceUpdated）。
@@ -1307,10 +1315,12 @@ class Computer(BaseComputer[PromptSession]):
         孤儿只由确认断开触发（不在此处理）。SKILL Home 未就绪 / 无 manager → 空列表。
 
         #317：方法保持旧签名/调用形状（boot、ResourceListChanged 与既有测试锚点），内部收敛到统一单飞入口
-        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取；``outcome.notify``
-        （变更/eager 成功）在本入口补发 ``mark_dirty``，避免 boot/调用方吞掉通知（无客户端时 emit 为 no-op）。
-        #323：``ResourceListChanged`` 路径每次通知都调用本入口（无集合比较）；wire 通知**仅**由
-        ``outcome.notify`` 决定——集合未变的轮次不产生 ``server:update_skills``。
+        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取。
+        #323：``ResourceListChanged`` 路径每次通知都调用本入口（无集合比较）；wire 通知由
+        :meth:`_settle_skill_refresh_notifications` **统一结算**——``outcome.notify``（registry 真实变化 /
+        eager force）与 lazy 超时补发（§4.4）同一规则，集合未变的轮次不产生 ``server:update_skills``。
+        外部轮（本方法）必须自己结算：惰性等待超时后由本轮回补发，否则 ``_skill_notify_on_complete``
+        永远无人结算（要求该轮覆盖这些来源）。
 
         Args:
             bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 移除对账。
@@ -1322,8 +1332,7 @@ class Computer(BaseComputer[PromptSession]):
             return []
         scopes = {bundle_id} if bundle_id is not None else None
         outcome = await self._run_skill_refresh(scopes)
-        if outcome.notify and not self._skill_refresh_stopped:
-            self._skill_debouncer.mark_dirty()
+        self._settle_skill_refresh_notifications(outcome)
         return outcome.registered
 
     async def _run_skill_refresh(
@@ -1608,6 +1617,11 @@ class Computer(BaseComputer[PromptSession]):
                             asyncio.get_running_loop().time(),
                         )
                     self._skill_discovered_tokens.pop(bid, None)
+
+            # #323 fail-closed：staging 在「换入 + 回滚双失败」时已立即 unregister 该 name（不再回到
+            # present 对账），单独并入 removed 记账，保证结构化报告的 skills_removed 不遗漏它。
+            for bid, dropped in result.dropped_by_source.items():
+                removed_by_source.setdefault(bid, []).extend(dropped)
 
             changed = self._skill_registry.revision != revision_before
             report: SkillRefreshResult | None = None
@@ -2041,7 +2055,12 @@ class Computer(BaseComputer[PromptSession]):
             logger.error("client:get_skills 惰性发现失败 / lazy discovery failed: %s", e, exc_info=True)
 
     async def _await_skill_refresh_lock(self, timeout: float, needed: set[str]) -> None:
-        """有界等待单飞锁释放（外部在途轮次完成）；超时把 ``needed`` 登记为待补发来源。"""
+        """有界等待单飞锁释放（外部在途轮次完成）；超时把 ``needed`` 登记为待补发来源。
+
+        #323：成功获锁**不清** ``_skill_notify_on_complete``——外部轮在释放锁前已由
+        :meth:`_settle_skill_refresh_notifications` 按「**实际覆盖**的超时来源」结算；此处盲清会把
+        未被该轮覆盖的来源一并丢弃（§4.4 的 MUST 补发将永久丢失）。标记只由覆盖轮结算。
+        """
         acquired = False
         try:
             await asyncio.wait_for(self._skill_refresh_lock.acquire(), timeout=timeout)
@@ -2053,8 +2072,7 @@ class Computer(BaseComputer[PromptSession]):
             )
         finally:
             if acquired:
-                # 外部轮已完成且其 caller 已按变更 emit；清掉这些来源的待补发标记。
-                self._skill_notify_on_complete -= needed
+                # 仅释放锁；待补发标记由外部轮的 _settle_skill_refresh_notifications 结算（覆盖才清）。
                 self._skill_refresh_lock.release()
 
     # ── #317 B：公共结构化 MCP SKILL 刷新 API ─────────────────────────────────

@@ -925,15 +925,99 @@ async def test_await_skill_refresh_lock_timeout_marks_notify_on_complete(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_await_skill_refresh_lock_success_settles_pending(tmp_path: Path) -> None:
-    """#323 覆盖补齐：外部轮已释放 → 立即获锁并只清掉本请求对应的待补发标记。"""
+async def test_await_skill_refresh_lock_success_keeps_markers_for_covering_round(tmp_path: Path) -> None:
+    """#323 审查：获锁成功**不得**盲清待补发标记——只有覆盖轮（settlement）才能清对应来源。"""
     comp = _computer(tmp_path)
     comp._skill_notify_on_complete.update({"a", "z"})
 
     await comp._await_skill_refresh_lock(1.0, {"a"})
 
-    assert comp._skill_notify_on_complete == {"z"}, "成功等到外部轮后，对应来源的补发标记须清除"
+    assert comp._skill_notify_on_complete == {"a", "z"}, "未覆该来源的轮次不得清标记（否则 §4.4 补发永久丢失）"
     assert not comp._skill_refresh_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_external_round_settles_lazy_timeout_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 审查 🔴：外部全量轮完成时必须结算 lazy 超时补发——即使 registry 无变化（§4.4 MUST）。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()  # 基线注册
+    revision = comp.skill_registry.revision
+    notified = _spy_notify(comp, monkeypatch)
+    comp._skill_notify_on_complete.update({"a", "z"})  # a=本轮覆盖；z=未覆盖（须保留）
+
+    await comp._on_resource_list_changed_skills()  # 外部全量轮（无 registry 变化）
+
+    assert comp.skill_registry.revision == revision, "本轮无真实变化"
+    assert notified, "lazy 超时覆盖来源的完成轮 MUST 补发 server:update_skills"
+    assert comp._skill_notify_on_complete == {"z"}, "只结算本轮覆盖的来源，未覆盖标记不得被清"
+
+
+@pytest.mark.asyncio
+async def test_list_changed_revision_fallback_notifies_on_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 审查 🟡：异常轮可能已产生部分 registry 变更 → 与后台 loop 同口径按 revision 补发通知。"""
+    comp = _computer(tmp_path)
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    notified = _spy_notify(comp, monkeypatch)
+
+    async def _partial_then_boom(bundle_id: str | None = None) -> list[str]:
+        comp.skill_registry.register(
+            {"name": "mcp:a:partial", "source": "mcp:a", "uri": "skill://a/partial", "path": str(pkg), "description": "d"}
+        )
+        raise RuntimeError("stage exploded mid-round")
+
+    monkeypatch.setattr(comp, "_restage_mcp_skills", _partial_then_boom)
+
+    await comp._on_resource_list_changed_skills()
+
+    assert notified, "异常轮的部分 registry 变更必须补发 update_skills"
+
+
+@pytest.mark.asyncio
+async def test_refresh_report_lists_fail_closed_dropped_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 审查 🟡：fail-closed unregister 的 name 必须进入结构化报告的 skills_removed。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    other_src = tmp_path / "src-other"
+    other_src.mkdir(parents=True)
+    (other_src / "SKILL.md").write_text("---\nname: other\ndescription: other skill\n---\n# other\n", encoding="utf-8")
+    other = Resource(uri="skill://a/other", name="other", _meta={"source": "mounted", "mount_dir": str(other_src)})
+    mgr.set_source("a", pairs=[("a", res), ("a", other)], token=(object(), 1))
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+
+    real_rename = Path.rename
+
+    def flaky_rename(self: Path, target: str | Path) -> Path:
+        tgt = Path(target)
+        # 只打击 demo：换入失败 + 回滚失败 → 旧版丢失 → fail-closed unregister。
+        if self.name.startswith(".staging-") and tgt.name == "demo":
+            raise OSError("work->final failure")
+        if self.name.startswith(".old-") and self.name.endswith("-demo"):
+            raise OSError("rollback failure")
+        return real_rename(self, tgt)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+
+    result = await comp.arefresh_mcp_skills()
+
+    assert "mcp:a:demo" in result.skills_removed, "fail-closed 丢 ref 必须进入结构化 removed 报告"
+    assert result.registry_changed is True
+    assert comp.skill_registry.resolve("mcp:a:demo") is None
+    assert comp.skill_registry.resolve("mcp:a:other") is not None, "同 source 其它 skill 不受累"
 
 
 @pytest.mark.asyncio
