@@ -2448,6 +2448,66 @@ async def test_stage_ex_mid_materialize_failure_preserves_old_package_bytes(tmp_
     assert reg.resolve("mcp:srv:my-skill") is not None, "旧 ref 仍可读，无悬空 active"
 
 
+async def test_stage_ex_swap_failure_with_lost_old_version_unregisters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 fail-closed：swap 失败且回滚也失败（final 缺失）→ 立即丢弃**该 name** 的 ref，不暴露悬空 active。
+
+    对齐 rust-sdk ``old_version_lost``：回滚失败时旧包滞留 ``.old-*``、final 缺失；若保留 registry 旧 ref，
+    ``get_skill`` / ``read`` 会指向不存在的路径，直到下一轮 ``_cleanup_staging_residue`` 才自愈。
+    正对照：解除注入后下一轮**真实 staging** 成功重装（磁盘备份先自愈回 final，再原子换入）。
+    """
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "SKILL.md").write_text(_skill_md(), encoding="utf-8")
+    res = _root("skill://h/my-skill", {"source": "mounted", "mount_dir": str(mount)})
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "SKILL.md").write_text(_skill_md(name="other-skill"), encoding="utf-8")
+    res_other = _root("skill://h/other-skill", {"source": "mounted", "mount_dir": str(other)})
+    pairs = [("srv", res), ("srv", res_other)]
+    listing = _detailed_listing(pairs, authoritative=("srv",))
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+
+    first = await stage_mcp_skills_ex(FakeManager(pairs), reg, home, listing=listing)
+    assert sorted(first.registered) == ["mcp:srv:my-skill", "mcp:srv:other-skill"]
+    final = home / "mcp" / "srv" / "my-skill"
+    assert (final / "SKILL.md").is_file()
+
+    real_rename = Path.rename
+    fail_work = True
+    fail_rollback = True
+
+    def flaky_rename(self: Path, target: str | Path) -> Path:
+        tgt = Path(target)
+        # 只打击 my-skill：work→final 失败 + 回滚（.old-*-my-skill → final）也失败。
+        if fail_work and self.name.startswith(".staging-") and tgt.name == "my-skill":
+            raise OSError("work->final failure")
+        if fail_rollback and self.name.startswith(".old-") and self.name.endswith("-my-skill"):
+            raise OSError("rollback failure")
+        return real_rename(self, tgt)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+
+    out = await stage_mcp_skills_ex(FakeManager(pairs), reg, home, listing=listing)
+
+    assert "mcp:srv:my-skill" not in reg, "回滚失败（旧版丢失）必须立即丢弃该 ref"
+    assert reg.resolve("mcp:srv:other-skill") is not None, "同 source 其它 ref 不得受影响"
+    assert "skill://h/my-skill" in out.failed_uris, "失败仍须计入诊断"
+    assert all(Path(ref["path"]).is_dir() for ref in reg.active_refs()), "不得留下 path 缺失的 active ref"
+
+    # 正对照：解除注入 → 下一轮成功 staging 重装（磁盘 .old-* 先自愈回 final，再原子换入）
+    fail_work = False
+    fail_rollback = False
+    recovered = await stage_mcp_skills_ex(FakeManager(pairs), reg, home, listing=listing)
+
+    assert "mcp:srv:my-skill" in recovered.registered
+    ref = reg.resolve("mcp:srv:my-skill")
+    assert ref is not None
+    assert (Path(ref["path"]) / "SKILL.md").is_file()
+
+
 async def test_stage_ex_cancellation_during_materialize_cleans_work_dir(tmp_path: Path) -> None:
     """CancelledError 落在物化 await 上 → work 目录仍须清理（不依赖下一轮自愈）。"""
     root_uri = "skill://h/cancel-skill"

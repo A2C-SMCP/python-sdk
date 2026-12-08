@@ -729,6 +729,9 @@ def _cleanup_staging_residue(home: Path, bundle_id: str) -> None:
     - ``final`` 缺失 → 把**最新**备份 rename 回 final（恢复），其余备份删除；
     - ``final`` 已存在 → 删除全部遗留备份（已被更新包取代）。
 
+    #323：回滚失败时 registry 侧的旧 ref 已由调用方立即 unregister（fail-closed）；本函数只负责把
+    磁盘备份自愈回 final，**不再**承诺「下一轮自愈注册」——重新声明且物化成功才会重新入册。
+
     只处理 ``.old-<32hex>-<final>`` 形状；其余目录不碰。单写者假设（同一 SKILL Home 由单个 Computer
     刷新；多 Computer 共享 home 的磁盘隔离不在 #317 范围）。
     """
@@ -773,6 +776,8 @@ def _swap_into_place(work: Path, final: Path) -> None:
     """把已完成的 work 包原子换入 final（POSIX 同文件系统两段 rename）。
 
     ``final`` 已存在时先改名为 ``.old-<run>``；work→final 失败则回滚。成功后删除旧包。
+    若回滚也失败，``final`` 缺失、旧包滞留 ``.old-*``——调用方（:func:`_finalize_and_register`）
+    必须据此丢弃 registry 旧 ref（#323 fail-closed）；磁盘备份仍由 ``_cleanup_staging_residue`` 后续自愈。
     """
     if work == final:
         return
@@ -884,11 +889,26 @@ def _finalize_and_register(
     try:
         _swap_into_place(staged, final)
     except Exception as e:
-        logger.error(
-            "atomic swap failed for %s (%s); keeping previous package",
-            sanitize_path_for_diagnostics(root_uri),
-            safe_exception_text(e),
-        )
+        if not final.exists():
+            # #323 fail-closed（对齐 rust-sdk ``old_version_lost``）：换入失败且备份回滚也失败 ⇒ final
+            # 缺失、旧包滞留 ``.old-*`` —— registry 里的旧 ref 已悬空（get_skill / read 指向不存在的
+            # 路径），必须立即移除。以文件系统真值为判据，不新增异常类型。合成名 ``mcp:<bundle_id>:<skill>``
+            # 构造上不碰撞（naming.py：bundle_id 原样入段、同 Computer 内唯一），故按 name 直接 unregister
+            # 与 rust 一致，不会误删其它 source 的 ref。
+            logger.error(
+                "atomic swap failed and previous package is gone for %s; dropping registered skill %s (%s)",
+                sanitize_path_for_diagnostics(root_uri),
+                redact_git_urls_in_text(name),
+                safe_exception_text(e),
+            )
+            registry.unregister(name)
+        else:
+            # 回滚成功（或旧包本就存在）：包仍是上一完整版本 → 保留既有 ref（瞬时失败不误删）。
+            logger.error(
+                "atomic swap failed for %s (%s); keeping previous package",
+                sanitize_path_for_diagnostics(root_uri),
+                safe_exception_text(e),
+            )
         _fail(f"atomic swap failed: {safe_exception_text(e)}")
         return None
 

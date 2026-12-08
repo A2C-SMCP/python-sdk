@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from mcp.types import Resource
+from mcp.types import Resource, ResourceListChangedNotification
 
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.mcp_clients.skill_enumeration import (
@@ -84,6 +84,17 @@ class _DetailedManager:
         if bundle_id in self.scoped_listings:
             return self.scoped_listings[bundle_id]
         return _listing([], statuses={bundle_id: SkillEnumerationStatus.CLIENT_UNAVAILABLE})
+
+    async def list_skill_resources(self, bundle_id: str | None = None) -> list[tuple[str, Resource]]:
+        """旧式回退面：供变异 M2「重引 source-blind union 短路」可运行（正常路径走 enumerate）。"""
+        pairs = self.full_listing.pairs
+        if bundle_id is None:
+            return list(pairs)
+        return [(bid, res) for bid, res in pairs if bid == bundle_id]
+
+    async def list_windows(self) -> list[tuple[str, Resource]]:
+        """资源刷新一轮会先跑 window 路径；无窗口资源。"""
+        return []
 
     def active_skill_source_tokens(self) -> dict[str, tuple[object, int]]:
         return {bid: tok for bid, tok in self.tokens.items() if bid in self.usable}
@@ -200,7 +211,7 @@ async def test_eager_start_notifies_even_without_change(
 async def test_restage_entry_notifies_on_eager_force(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """🟡3：`_restage_mcp_skills` 消费 eager force 后必须把 outcome.notify 转 mark_dirty（boot/调用方）。"""
+    """🟡3（#323 隔离度强化）：集合无变化、**仅** eager force 时也必须通知。"""
     comp = _computer(tmp_path)
     dummy_client = type("_DummyClient", (), {})()
     comp.socketio_client = dummy_client  # type: ignore[assignment]
@@ -208,13 +219,18 @@ async def test_restage_entry_notifies_on_eager_force(
     res = _mounted("skill://a/demo", tmp_path / "src-a")
     mgr.set_source("a", pairs=[("a", res)], token=(object(), 1))
     comp.mcp_manager = mgr  # type: ignore[assignment]
-    comp._skill_force_notify.add("a")
+
+    # 先建基线：注册本身会推进 revision——旧写法「首轮注册 + force」会因真实变化而绿，未隔离 force。
+    await comp._restage_mcp_skills()
+    revision = comp.skill_registry.revision
     notified = _spy_notify(comp, monkeypatch)
+    comp._skill_force_notify.add("a")
 
     await comp._restage_mcp_skills()
 
     assert dummy_client is not None
-    assert notified, "eager force 在 _restage 入口也必须触发通知"
+    assert comp.skill_registry.revision == revision, "集合无变化——通知不得来自真实变化"
+    assert notified, "仅 eager force 在 _restage 入口也必须触发通知"
 
 
 @pytest.mark.asyncio
@@ -812,10 +828,10 @@ async def test_successful_list_removes_orphaned_entry_too(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_stale_skills_cache_does_not_block_reinstalling_readded_skill(
+async def test_successful_list_removal_then_readd_via_list_changed_reinstalls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """🔴2 回归锁：lifecycle/lazy 移除不回写旧缓存时，同 client 重新声明 + list_changed 仍须重装。"""
+    """#323：成功列表移除 → 同 client 重新声明 + list_changed → 必须重装（list_changed 路径无条件重刷）。"""
     comp = _computer(tmp_path)
     mgr = _DetailedManager()
     token = (object(), 1)
@@ -825,25 +841,99 @@ async def test_stale_skills_cache_does_not_block_reinstalling_readded_skill(
     await comp._restage_mcp_skills()
     assert comp.skill_registry.resolve("mcp:a:demo") is not None
 
-    # 成功列表移除 → unregister；刷新入口必须把缓存同步为 Registry 真值（不再含该 URI）
+    # 成功全量列表移除 → unregister（移除权威）
     mgr.set_source("a", pairs=[], token=token)
     await comp._restage_mcp_skills()
     assert "mcp:a:demo" not in comp.skill_registry
-    assert "skill://a/demo" not in comp._skills_cache
 
-    # 人为制造陈旧缓存（原 bug 条件）+ 同 client 重新声明 + list_changed → 不得集合相等短路
-    comp._skills_cache = {"skill://a/demo"}
+    # 同 client 重新声明 + list_changed → 重装
     mgr.set_source("a", pairs=[("a", res)], token=token)
-
-    async def _same_refs() -> set[str]:
-        return {"skill://a/demo"}
-
-    comp._acollect_skill_refs = _same_refs  # type: ignore[method-assign]
     _spy_notify(comp, monkeypatch)
 
     await comp._on_resource_list_changed_skills()
 
-    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "陈旧缓存不得让重新声明被短路"
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "list_changed 必须无条件重刷并重装"
+
+
+@pytest.mark.asyncio
+async def test_list_changed_unconditionally_restages_and_gates_notify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323：list_changed 无条件重刷（不再做全局集合比较）；wire 通知只由真实变化门控。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()  # 基线注册
+    notified = _spy_notify(comp, monkeypatch)
+    calls_before = len(mgr.enumerate_calls)
+
+    await comp._on_resource_list_changed_skills()  # 同内容：无真实变化
+
+    assert len(mgr.enumerate_calls) == calls_before + 1, "list_changed 必须无条件触发一轮全量枚举"
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+    assert notified == [], "无真实变化的轮次不得发 server:update_skills"
+
+    # 成功空列表 → 移除（真实变化）→ 必须通知
+    mgr.set_source("a", pairs=[], token=token)
+    await comp._on_resource_list_changed_skills()
+
+    assert comp.skill_registry.resolve("mcp:a:demo") is None
+    assert notified, "真实移除必须发 server:update_skills"
+
+
+@pytest.mark.asyncio
+async def test_list_changed_restages_when_shared_uri_kept_by_other_source(tmp_path: Path) -> None:
+    """#323 核心：a/b 共享同一 skill:// URI；a 的成功空列表 → a 移除、b 保留（source-blind 并集会短路）。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token_a = (object(), 1)
+    token_b = (object(), 2)
+    shared = _mounted("skill://shared/demo", tmp_path / "src-shared")
+    mgr.set_source("a", pairs=[("a", shared)], token=token_a)
+    mgr.set_source("b", pairs=[("b", shared)], token=token_b)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+    assert comp.skill_registry.resolve("mcp:b:demo") is not None
+
+    # a 的成功全量列表不再包含该 URI（b 仍持有 → 全局并集不变）
+    mgr.set_source("a", pairs=[], token=token_a)
+    await comp._on_resource_list_changed_skills()
+
+    assert comp.skill_registry.resolve("mcp:a:demo") is None, "a 的移除不得被全局并集短路"
+    assert comp.skill_registry.resolve("mcp:b:demo") is not None, "b 不得被 a 的移除牵连"
+
+    # a 重新声明 → 重装
+    mgr.set_source("a", pairs=[("a", shared)], token=token_a)
+    await comp._on_resource_list_changed_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "a 重新声明必须重装"
+
+
+@pytest.mark.asyncio
+async def test_await_skill_refresh_lock_timeout_marks_notify_on_complete(tmp_path: Path) -> None:
+    """#323 覆盖补齐：等待外部全量轮超时 → 登记待补发来源（不硬错、不抛）。"""
+    comp = _computer(tmp_path)
+    await comp._skill_refresh_lock.acquire()
+    try:
+        await comp._await_skill_refresh_lock(0.01, {"a"})
+        assert "a" in comp._skill_notify_on_complete, "超时来源必须登记，完成轮补发 update_skills"
+    finally:
+        comp._skill_refresh_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_await_skill_refresh_lock_success_settles_pending(tmp_path: Path) -> None:
+    """#323 覆盖补齐：外部轮已释放 → 立即获锁并只清掉本请求对应的待补发标记。"""
+    comp = _computer(tmp_path)
+    comp._skill_notify_on_complete.update({"a", "z"})
+
+    await comp._await_skill_refresh_lock(1.0, {"a"})
+
+    assert comp._skill_notify_on_complete == {"z"}, "成功等到外部轮后，对应来源的补发标记须清除"
+    assert not comp._skill_refresh_lock.locked()
 
 
 @pytest.mark.asyncio
@@ -938,3 +1028,50 @@ async def test_lazy_timeout_notifies_after_completion_even_without_change(
 
     assert comp.skill_registry.revision == revision
     assert notified, "lazy 超时后的完成轮即使无变化也必须补发 update_skills"
+
+
+@pytest.mark.asyncio
+async def test_list_changed_storm_coalesces_to_one_extra_restage(tmp_path: Path) -> None:
+    """#323：在途风暴不按通知数放大（至多补跑一轮），且补跑轮必须反映最后一次变更（不丢尾）。"""
+    comp = _computer(tmp_path)
+    mgr = _DetailedManager()
+    token = (object(), 1)
+    mgr.set_source("a", pairs=[], token=token)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+
+    calls: list[str | None] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig = comp._restage_mcp_skills
+
+    async def gated(bundle_id: str | None = None) -> list[str]:
+        calls.append(bundle_id)
+        if len(calls) == 1:
+            # 首轮先按启动时状态枚举（空）后卡住，模拟慢轮次；后续通知只能标脏。
+            result = await orig(bundle_id)
+            entered.set()
+            await release.wait()
+            return result
+        return await orig(bundle_id)
+
+    comp._restage_mcp_skills = gated  # type: ignore[method-assign]
+
+    await comp._on_manager_change(SimpleNamespace(root=ResourceListChangedNotification()))
+    await asyncio.wait_for(entered.wait(), timeout=2)
+
+    # 在途期间：source 真实变化 + 20 条 list_changed（布尔脏位，不得放大成 20 轮）
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr.set_source("a", pairs=[("a", res)], token=token)
+    for _ in range(20):
+        await comp._on_manager_change(SimpleNamespace(root=ResourceListChangedNotification()))
+
+    release.set()
+    while True:
+        task = comp._resource_refresh_task
+        if task is None or task.done():
+            break
+        await task
+
+    assert calls == [None, None], "在途风暴只允许一轮补跑，不得按通知数放大"
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None, "补跑轮必须反映最后一次变更（不丢尾）"
+    await comp._skill_debouncer.aflush()

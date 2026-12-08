@@ -14,12 +14,12 @@ Unit tests for #210: resource-change refreshes must not run inline inside the MC
 
 ``_on_manager_change`` is an MCP receive-loop inline callback; awaiting a same-session request there
 deadlocks (#127 同源约束；#210 复现 window / skill 两条路径)。本修复把三条含真实 RPC 的刷新路径
-（① window 集合、② skill 集合、③ skill 内容）统一调度到后台任务，并按**动作**分设脏位 —— ② 会先比对
-``resources/list`` 的 URI 集合，而 ③（``resources/updated``）**不比对**；两者共用一位会让「集合不变、内容
-变了」的内容级更新被比对挡掉（静默丢更新）。
+（① window 集合、② skill 列表、③ skill 内容）统一调度到后台任务，并按**动作**分设脏位 —— #323 起
+② 与 ③ 都**无条件**全量重刷，但通知语义不同：③（``resources/updated``）无条件通知，② 只认刷新结果的
+真实变化（``outcome.notify``）；共用一位会让其中一种通知语义漂移。
 
-The three RPC-bearing refresh paths are scheduled onto a background task with per-**action** dirty flags:
-② compares the resource-set first while ③ must not, so they cannot share one flag.
+The three RPC-bearing refresh paths are scheduled onto a background task with per-**action** dirty flags;
+since #323 both ② and ③ restage unconditionally, but keep distinct flags for their notification semantics.
 """
 
 from __future__ import annotations
@@ -189,16 +189,11 @@ class TestRefreshLeavesReceiveLoop:
         computer = await _booted_computer(tmp_path)
         restaged: list[int] = []
 
-        async def same_refs() -> set[str]:
-            return {"skill://srv/demo"}
-
         async def fake_restage(server_name: str | None = None) -> list[str]:
             restaged.append(1)
             return ["mcp:srv:demo"]
 
-        computer._acollect_skill_refs = same_refs  # type: ignore[method-assign]
         computer._restage_mcp_skills = fake_restage  # type: ignore[method-assign]
-        computer._skills_cache = {"skill://srv/demo"}  # 与采集一致 → 集合路径会跳过
 
         await computer._on_manager_change(_res_updated("skill://srv/demo"))
         await _settle_resources(computer)
@@ -232,9 +227,6 @@ class TestLocalStateFirst:
         async def fake_windows() -> set[str]:
             return {"window://host/main"}
 
-        async def fake_refs() -> set[str]:
-            return {"skill://srv/demo"}
-
         async def fake_restage(server_name: str | None = None) -> list[str]:
             restaged.append(1)
             computer.skill_registry.register(
@@ -243,7 +235,6 @@ class TestLocalStateFirst:
             return ["mcp:srv:demo"]
 
         computer._acollect_window_uris = fake_windows  # type: ignore[method-assign]
-        computer._acollect_skill_refs = fake_refs  # type: ignore[method-assign]
         computer._restage_mcp_skills = fake_restage  # type: ignore[method-assign]
         assert computer.socketio_client is None
 
@@ -251,8 +242,8 @@ class TestLocalStateFirst:
         await _settle_resources(computer)
 
         assert computer._windows_cache == {"window://host/main"}, "未入房间不代表本地窗口缓存应停滞"
-        # #317：缓存由 Registry 实时活跃投影提交（fake restage 已登记该 ref）
-        assert computer._skills_cache == {"skill://srv/demo"}, "未入房间仍须物化 SKILL（否则入房后 get_skills 陈旧）"
+        # #323：list_changed 无条件重刷（不再有集合比较缓存），fake restage 已登记该 ref
+        assert computer.skill_registry.resolve("mcp:srv:demo") is not None, "未入房间仍须物化 SKILL"
         assert restaged == [1]
         await computer._skill_debouncer.aflush()  # 结算挂起的 SKILL 去抖窗口，避免遗留任务
 
@@ -289,11 +280,7 @@ class TestRefreshSemanticsPreserved:
         async def same_windows() -> set[str]:
             return {"window://host/main"}
 
-        async def empty_refs() -> set[str]:
-            return set()
-
         computer._acollect_window_uris = same_windows  # type: ignore[method-assign]
-        computer._acollect_skill_refs = empty_refs  # type: ignore[method-assign]
         computer._windows_cache = {"window://host/main"}
 
         await computer._on_manager_change(_res_list_changed())
@@ -311,11 +298,7 @@ class TestRefreshSemanticsPreserved:
         async def changed_windows() -> set[str]:
             return {"window://host/main", "window://host/side"}
 
-        async def empty_refs() -> set[str]:
-            return set()
-
         computer._acollect_window_uris = changed_windows  # type: ignore[method-assign]
-        computer._acollect_skill_refs = empty_refs  # type: ignore[method-assign]
 
         await computer._on_manager_change(_res_list_changed())
         await _settle_resources(computer)
@@ -377,11 +360,7 @@ class TestRefreshSemanticsPreserved:
         async def boom() -> set[str]:
             raise RuntimeError("collect boom")
 
-        async def empty_refs() -> set[str]:
-            return set()
-
         computer._acollect_window_uris = boom  # type: ignore[method-assign]
-        computer._acollect_skill_refs = empty_refs  # type: ignore[method-assign]
 
         await computer._on_manager_change(_res_list_changed())  # 不得抛出
         await _settle_resources(computer)
@@ -432,11 +411,7 @@ class TestCoalescingAndShutdown:
             await gate.wait()  # 卡住在途轮次，制造停机窗口
             return {"window://host/main"}
 
-        async def empty_refs() -> set[str]:
-            return set()
-
         computer._acollect_window_uris = slow_windows  # type: ignore[method-assign]
-        computer._acollect_skill_refs = empty_refs  # type: ignore[method-assign]
 
         window_saw_no_task: list[bool] = []
 

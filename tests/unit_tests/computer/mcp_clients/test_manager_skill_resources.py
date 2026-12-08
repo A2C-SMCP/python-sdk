@@ -124,7 +124,7 @@ async def test_read_resource_delegates_and_unknown_server_raises() -> None:
 # #317 enumerate_skill_resources：按来源的枚举结论
 # ===========================================================================
 async def test_enumerate_ok_zero_resources_is_authoritative() -> None:
-    """OK + 0 条 = 权威空集（对账会孤儿该来源）；token 记录 client + generation。"""
+    """OK + 0 条 = 权威空集（对账会**移除**该来源的技能，不是标孤儿）；token 记录 client + generation。"""
     client = _PagedClient([([], None)])
     mgr = MCPServerManager()
     mgr._active_clients = {"empty": client}  # type: ignore[assignment]

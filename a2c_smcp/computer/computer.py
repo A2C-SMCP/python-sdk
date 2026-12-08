@@ -396,12 +396,13 @@ class Computer(BaseComputer[PromptSession]):
         # #210：资源刷新后台任务句柄 + **按动作**分设的三个脏位。三条路径都含对**同一 MCP 会话**的真实 RPC
         # （list_windows / list_skill_resources / read_resource），同样不得在接收循环内联执行。
         #   ① ``_windows_list_dirty``   ：window:// 集合比对 → 变则 emit 桌面刷新
-        #   ② ``_skills_list_dirty``    ：skill:// 集合比对 → 变则重物化 + 提交 ``_skills_cache`` + 标脏去抖器
-        #   ③ ``_skills_content_dirty`` ：skill 内容级更新 → **无条件**重物化 + 标脏去抖器（**不比对、不提交缓存**）
-        # ② 与 ③ **不可合并**：``resources/updated`` 存在的意义正是「URI 集合不变、内容变了」，共用一位会让
-        # 比对把内容级更新挡掉 → Registry 永远停在旧内容（静默丢更新）。
-        # Resource-refresh background task handle + per-**action** dirty flags (#210); ② compares the
-        # resource set while ③ must not, so they cannot share a single flag.
+        #   ② ``_skills_list_dirty``    ：skill:// 列表通知 → **无条件**全量重刷；wire 通知只认刷新结果的
+        #      真实变化（``outcome.notify``），本路径不得额外 mark_dirty（#323）
+        #   ③ ``_skills_content_dirty`` ：skill 内容级更新 → **无条件**重物化 + 无条件标脏去抖器
+        # ② 与 ③ **不可合并**：③ 必须无条件通知（内容更新没有「集合变化」可比），② 的通知只由 registry
+        # 真实变化决定；共用一位会让其中一种通知语义漂移（#323 起两者都无条件重刷，分设只为通知语义）。
+        # Resource-refresh background task handle + per-**action** dirty flags (#210); since #323 both ② and
+        # ③ restage unconditionally, but keep distinct flags for their notification semantics.
         self._resource_refresh_task: asyncio.Task[None] | None = None
         self._windows_list_dirty: bool = False
         self._skills_list_dirty: bool = False
@@ -443,12 +444,12 @@ class Computer(BaseComputer[PromptSession]):
         self._windows_cache: set[str] = set()
 
         # v0.2.1 SKILL 子系统 / v0.2.1 SKILL subsystem（设计 §5.1，#66）
-        # 持有 name → A2CSkillRef 物化索引；SKILL Home 于 boot_up 解析落盘；skill:// 缓存仿窗口缓存。
-        # Hold the materialized Registry; SKILL Home resolved at boot_up; skill:// cache mirrors windows cache.
+        # 持有 name → A2CSkillRef 物化索引；SKILL Home 于 boot_up 解析落盘；mcp 源物化结果以 Registry
+        # 为唯一真值（#323 起不再维护 URI 集合镜像缓存）。
+        # Hold the materialized Registry; SKILL Home resolved at boot_up; Registry is the single source of truth.
         self._skill_registry: SkillRegistry = SkillRegistry()
         self._skill_home_override: Path | None = skill_home
         self._skill_home: Path | None = None
-        self._skills_cache: set[str] = set()
 
         # #317：mcp 源生命周期发现 / mcp-source lifecycle discovery
         # - 单飞锁 + pending（None = 全量）+ 一次性 drain-to-idle 任务；
@@ -941,10 +942,10 @@ class Computer(BaseComputer[PromptSession]):
             raise
 
         # v0.2.1 SKILL 子系统启动初始化（设计 §5.1，#66）：解析 SKILL Home → 治理启动恢复（#117）→
-        # 物化 mcp 源 skill:// → 填充 Registry → 初始化 skill:// 缓存。失败隔离：记 ERROR、**不**阻断
-        # Computer 启动（skill.md §1.5：SKILL 通道对部分失败健壮）。
+        # 物化 mcp 源 skill:// → 填充 Registry。失败隔离：记 ERROR、**不**阻断 Computer 启动
+        # （skill.md §1.5：SKILL 通道对部分失败健壮）。
         # SKILL subsystem boot init: resolve Home → governance recovery (#117) → materialize mcp-source
-        # skills → seed cache. Failure-isolated: log ERROR, never block Computer boot.
+        # skills into the Registry. Failure-isolated: log ERROR, never block Computer boot.
         try:
             self._skill_home = self._resolve_skill_home()
         except Exception as e:  # pragma: no cover — 防御性兜底
@@ -986,7 +987,6 @@ class Computer(BaseComputer[PromptSession]):
 
         try:
             await self._restage_mcp_skills()
-            self._skills_cache = await self._acollect_skill_refs()
         except Exception as e:  # pragma: no cover — 防御性兜底，正常路径已在内部各自降级
             logger.error(f"SKILL 子系统启动初始化失败（不阻断 Computer 启动）/ SKILL boot init failed (non-blocking): {e}", exc_info=True)
 
@@ -1149,12 +1149,14 @@ class Computer(BaseComputer[PromptSession]):
         连通话一并挂起）。
 
         三个按**动作**分设的开关 / Per-action switches: ``windows_list`` 走 window:// 集合比对、
-        ``skills_list`` 走 skill:// 集合比对、``skills_content`` 走**无条件**重物化。内容级更新
-        （``resources/updated``）的 URI 集合不变，故**不能**复用集合那位 —— 否则比对会把它挡掉。
+        ``skills_list`` 走 skill:// 列表通知的**无条件**全量重刷、``skills_content`` 走**无条件**重物化。
+        #323：list_changed 只是失效提示，不做集合比较（全局 URI 并集是 source-blind 的，会漏掉
+        「另一来源仍持同一 URI」的移除/重装）；技能通知一律由 ``_restage_mcp_skills`` 的
+        ``outcome.notify`` 按 registry 真实变化决定，**不得**在本路径额外标脏。
 
         合并规则 / Coalescing: 已有在途任务时仅置脏位，由在途轮次结算后**补跑一轮**（既不丢通知，也不并发
-        多轮 RPC）；``skills_content`` 在补跑轮里**吃掉** ``skills_list``（无条件重物化 ⊇ 集合路径的效果，
-        唯一代价是 ``_skills_cache`` 本轮不提交 → 下一次集合通知多跑一轮重物化，自愈）。
+        多轮 RPC）；``skills_content`` 与 ``skills_list`` 都触发同一种无条件重刷，同轮同时标脏时内容路径
+        吃掉列表路径即可（补跑轮按最新状态重枚举，不丢最后一次变更）。
         """
         if self.mcp_manager is None:
             logger.debug("MCP 管理器不存在（未 boot/已停机），忽略资源刷新调度")
@@ -1193,7 +1195,7 @@ class Computer(BaseComputer[PromptSession]):
                 if skills_content:
                     await self._on_skill_resource_updated()  # ③ 无条件重物化（内容级更新）
                 elif skills_list:
-                    await self._on_resource_list_changed_skills()  # ② 集合比对后再决定
+                    await self._on_resource_list_changed_skills()  # ② 无条件全量重刷（通知由刷新结果门控）
             except Exception as e:
                 logger.error(f"资源刷新失败，本轮跳过: {e}", exc_info=True)
                 # 审查 Y9：脏位在尝试**之前**已清，失败轮的工作若不还回去就永久丢失（下一次通知只会带来它
@@ -1253,36 +1255,22 @@ class Computer(BaseComputer[PromptSession]):
             )
 
     async def _on_resource_list_changed_skills(self) -> None:
-        """skill:// 集合变化 → 重物化 mcp 源 + **移除对账**（成功列表缺席→unregister）→ 去抖器标脏。
+        """skill:// 列表通知 → **无条件**全量重刷 mcp 源；wire 通知由刷新结果门控（#323）。
 
-        集合未变化则仅 DEBUG 跳过（设计 §5.1：``_acollect_skill_refs`` 集合相同跳过）。变化时重物化 mcp 源
-        并 :meth:`SkillEventDebouncer.mark_dirty`——emit 经去抖器与其它源在 300ms 窗口内合并为一次（设计 §8.1）。
-        skill:// set changed → restage mcp source + orphan reconcile → debouncer.mark_dirty; unchanged → DEBUG skip.
+        ``ResourceListChanged`` 只是**失效提示**（skill.md §5/§8.1），不是集合真值来源；移除权威是
+        「成功完成的全量列表」。旧实现用全局 ``skill://`` URI 并集（source-blind、根/子资源口径不一）
+        做短路：两个 server 共享同一 URI 时，单个 source 的移除/重新声明不改变并集 → 不重刷 →
+        陈旧残留或静默缺项。本路径不得再做集合比较。
+
+        ``server:update_skills`` 只由 :meth:`_restage_mcp_skills` 的 ``outcome.notify``（registry 真实
+        变化 / eager force）触发——本方法**不得**额外 ``mark_dirty``（否则无变化通知会变成 wire 噪声）。
+        List change is only an invalidation hint: restage unconditionally; the wire notify stays gated by the
+        registry's actual change. No set comparison here — a global URI union is source-blind.
         """
         try:
-            new_skills = await self._acollect_skill_refs()
-        except Exception as e:  # pragma: no cover
-            logger.error(f"收集 skill:// 资源失败，跳过 SKILL 刷新: {e}", exc_info=True)
-            return
-
-        # 🔴2：比较基准取 **Registry 实时活跃 mcp URI 投影**，而非可能陈旧的 `_skills_cache`
-        # （lifecycle/lazy 移除不回写缓存时，同 client 重新声明 + list_changed 会集合相等短路、
-        # 永不重装）。缓存仅作镜像，每轮刷新后同步。
-        current_uris = self._active_mcp_skill_uris()
-        if new_skills == current_uris:
-            self._skills_cache = current_uris
-            logger.debug("收到 ResourceListChanged 但 skill:// 集合未变化，跳过 SKILL 重物化 / skill:// set unchanged, skip")
-            return
-
-        added = len(new_skills - current_uris)
-        removed = len(current_uris - new_skills)
-        logger.info(f"skill:// 列表发生变化，重物化并标脏 SKILL 更新 | skill:// list changed. added={added}, removed={removed}")
-        try:
             await self._restage_mcp_skills()
-            self._skills_cache = self._active_mcp_skill_uris()
-            self._skill_debouncer.mark_dirty()
         except Exception as e:  # pragma: no cover
-            logger.error(f"SKILL 重物化/标脏失败: {e}", exc_info=True)
+            logger.error(f"SKILL 重物化失败: {e}", exc_info=True)
 
     async def _on_skill_resource_updated(self) -> None:
         """skill:// 资源内容更新 → 重物化 + 去抖器标脏（不比较集合，降低延迟，仿 window ResourceUpdated）。
@@ -1310,21 +1298,6 @@ class Computer(BaseComputer[PromptSession]):
         # 仅保留符合 WindowURI 协议的资源
         return {str(res.uri) for _srv, res in pairs if is_window_uri(str(res.uri))}
 
-    async def _acollect_skill_refs(self) -> set[str]:
-        """
-        收集当前所有 MCP Server 的 ``skill://`` 资源 URI 集合（去重）/ Collect deduplicated skill:// URI set。
-
-        用于 ``ResourceListChanged`` 缓存对比（集合相同跳过重物化，仿 :meth:`_acollect_window_uris`）。
-        ``manager.list_skill_resources`` 已按 ``skill://`` scheme 过滤并完整消费 cursor 翻页。
-
-        Returns:
-            set[str]: skill:// 资源 URI 集合（含子资源——任何变化都触发重物化，缓存对比更敏感）。
-        """
-        if not self.mcp_manager:
-            return set()
-        pairs = await self.mcp_manager.list_skill_resources()
-        return {str(res.uri) for _srv, res in pairs}
-
     async def _restage_mcp_skills(self, bundle_id: str | None = None) -> list[str]:
         """
         物化 mcp 源 ``skill://`` → 注册进 :class:`SkillRegistry` / Materialize & register mcp-source skills。
@@ -1336,6 +1309,8 @@ class Computer(BaseComputer[PromptSession]):
         #317：方法保持旧签名/调用形状（boot、ResourceListChanged 与既有测试锚点），内部收敛到统一单飞入口
         ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取；``outcome.notify``
         （变更/eager 成功）在本入口补发 ``mark_dirty``，避免 boot/调用方吞掉通知（无客户端时 emit 为 no-op）。
+        #323：``ResourceListChanged`` 路径每次通知都调用本入口（无集合比较）；wire 通知**仅**由
+        ``outcome.notify`` 决定——集合未变的轮次不产生 ``server:update_skills``。
 
         Args:
             bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 移除对账。
@@ -1367,17 +1342,6 @@ class Computer(BaseComputer[PromptSession]):
                 return await self._arefresh_mcp_skills_locked(scopes, want_report=want_report)
             finally:
                 self._skill_refresh_inflight = previous
-                # 🔴2：每轮（含 lifecycle/lazy/失败）结束后把 URI 缓存同步到 Registry 真值，
-                # 避免「成功列表移除后缓存仍含 URI → 后续 list_changed 集合相等短路」。
-                self._skills_cache = self._active_mcp_skill_uris()
-
-    def _active_mcp_skill_uris(self) -> set[str]:
-        """Registry 实时活跃 mcp 源 URI 投影（集合比较的单一真源，替代陈旧独立缓存）。"""
-        return {
-            str(ref.get("uri", ""))
-            for ref in self._skill_registry.active_refs()
-            if str(ref.get("source", "") or "").startswith("mcp:")
-        }
 
     def _mcp_ref_snapshot(self, scopes: set[str] | None) -> dict[str, tuple[A2CSkillRef, bool]]:
         """mcp refs 快照（含孤儿；按**精确** source 限定作用域）——#317 B 异常降级报告用。"""
