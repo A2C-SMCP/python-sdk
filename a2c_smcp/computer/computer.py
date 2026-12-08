@@ -1447,7 +1447,7 @@ class Computer(BaseComputer[PromptSession]):
             return None, False
         try:
             result = checker(bundle_id)
-        except Exception as exc:  # pragma: no cover — 防御性
+        except Exception as exc:
             logger.warning(
                 "has_usable_client probe failed for bundle_id=%r; skip orphan decision: %s",
                 bundle_id,
@@ -1820,8 +1820,9 @@ class Computer(BaseComputer[PromptSession]):
     ) -> SkillRefreshResult:
         """旧式 duck-typed manager 的降级报告：无 per-source 枚举状态，但有 staging 失败明细。
 
-        用 ``registered_by_source`` + ``failed_by_source`` 合成 per-source 行（枚举结论未知 → SUCCESS +
-        materialization_failures），使物化失败至少报 ``PARTIAL_SUCCESS``，不冒充完整成功。
+        用 ``registered_by_source`` + ``failed_by_source`` 合成 per-source 行：有注册 → SUCCESS（附
+        materialization_failures），failure-only → FAILED。全失败 → ``ALL_SERVERS_FAILED``，混合 →
+        ``PARTIAL_SUCCESS``，不冒充完整成功。
         """
         scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
         bundle_id = None if scopes is None else next(iter(scopes), None)
@@ -1837,46 +1838,31 @@ class Computer(BaseComputer[PromptSession]):
         resources_by_bid = Counter(bid for bid, _resource in listing.pairs)
         failures_by_bid = self._materialization_failures_by_bid(result)
         bids = sorted(set(result.registered_by_source) | set(failures_by_bid))
-        rows = [
-            SkillServerRefresh(
-                bundle_id=bid,
-                outcome=SkillServerOutcome(
-                    SkillServerOutcomeKind.SUCCESS, resources=resources_by_bid.get(bid, 0)
-                ),
-                skills_registered=tuple(sorted(result.registered_by_source.get(bid, ()))),
-                materialization_failures=failures_by_bid.get(bid, ()),
+        rows = []
+        for bid in bids:
+            registered = result.registered_by_source.get(bid, ())
+            # failure-only 的 bid 记为 FAILED：全失败 → ALL_SERVERS_FAILED，混合 → PARTIAL_SUCCESS。
+            # （枚举本身成功但全部技能物化失败，不应算 completed。）
+            kind = SkillServerOutcomeKind.SUCCESS if registered else SkillServerOutcomeKind.FAILED
+            rows.append(
+                SkillServerRefresh(
+                    bundle_id=bid,
+                    outcome=SkillServerOutcome(
+                        kind,
+                        resources=resources_by_bid.get(bid, 0) if registered else 0,
+                    ),
+                    skills_registered=tuple(sorted(registered)),
+                    materialization_failures=failures_by_bid.get(bid, ()),
+                )
             )
-            for bid in bids
-        ]
         if rows:
-            report = build_report(
+            return build_report(
                 scope=scope,
                 bundle_id=bundle_id,
                 servers=rows,
                 active_skill_count=self._active_mcp_skill_count(scopes),
                 registry_changed=changed,
                 skills_orphaned=tuple(sorted(orphaned)),
-            )
-            # 旧式 staging 只给 flat failed_uris（无 per-bundle 明细）：至少不得报完整成功。
-            if (
-                result.failed_uris
-                and not result.failed_by_source
-                and report.status is SkillRefreshStatus.SUCCESS
-            ):
-                report = replace(report, status=SkillRefreshStatus.PARTIAL_SUCCESS)
-            return report
-        if result.failed_uris:
-            return SkillRefreshResult(
-                scope=scope,
-                bundle_id=bundle_id,
-                status=(
-                    SkillRefreshStatus.PARTIAL_SUCCESS
-                    if result.registered
-                    else SkillRefreshStatus.ALL_SERVERS_FAILED
-                ),
-                skills_registered=tuple(sorted(result.registered)),
-                skills_orphaned=tuple(sorted(orphaned)),
-                registry_changed=changed,
             )
         return build_report(
             scope=scope,

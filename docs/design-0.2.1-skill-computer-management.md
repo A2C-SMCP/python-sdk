@@ -276,7 +276,8 @@ blob_handle = base64url( msgpack({
   | 其余 | `SUCCESS` |
 
   `completed` = `SUCCESS` + `NO_RESOURCES_CAPABILITY`（能力缺失 = 该通道无技能，不是刷新失败）；
-  `failed` = 枚举失败（`ENUMERATION_ERROR`）；`INACTIVE` 不参与成功/失败计数。停机 / manager / SKILL Home
+  `failed` = 枚举失败（`ENUMERATION_ERROR`）**或已尝试但会话不可用（`CLIENT_UNAVAILABLE`）**；`INACTIVE`
+  不参与成功/失败计数。停机 / manager / SKILL Home
   未就绪 / **语法非法** bundle_id → `UNAVAILABLE`（`error` 经统一脱敏+截断）。语法合法但未配置/未激活的
   id → `INACTIVE` + `SUCCESS_EMPTY`（对齐 rust scoped 分支；宿主应以 inventory 校验 id，勿把未知 id 展示成
   「刷新成功」）。

@@ -704,6 +704,46 @@ async def test_legacy_manager_reports_materialization_failure(tmp_path: Path) ->
     assert failure.message
 
 
+@pytest.mark.asyncio
+async def test_legacy_manager_cross_source_partial(tmp_path: Path) -> None:
+    """跨源：一源成功 + 一源 failure-only → PARTIAL_SUCCESS，失败源行 FAILED。"""
+    comp = _computer(tmp_path)
+    good = _mounted("skill://a/good", tmp_path / "src-good", "good")
+    broken = Resource(
+        uri="skill://b/broken",
+        name="broken",
+        _meta={"source": "mounted", "mount_dir": str(tmp_path / "missing")},
+    )
+    legacy = _LegacyManager([("a", good), ("b", broken)])
+    comp.mcp_manager = legacy  # type: ignore[assignment]
+
+    report = await comp.arefresh_mcp_skills()
+    assert report.status is SkillRefreshStatus.PARTIAL_SUCCESS
+    rows = {row.bundle_id: row for row in report.servers}
+    assert rows["a"].outcome.kind is SkillServerOutcomeKind.SUCCESS
+    assert rows["b"].outcome.kind is SkillServerOutcomeKind.FAILED
+    assert rows["b"].materialization_failures
+    assert report.skills_registered == ("mcp:a:good",)
+
+
+@pytest.mark.asyncio
+async def test_legacy_manager_all_failed_reports_all_servers_failed(tmp_path: Path) -> None:
+    """legacy 单源坏根零注册 → ALL_SERVERS_FAILED（不再伪装成 PARTIAL/成功）。"""
+    comp = _computer(tmp_path)
+    broken = Resource(
+        uri="skill://b/broken",
+        name="broken",
+        _meta={"source": "mounted", "mount_dir": str(tmp_path / "missing")},
+    )
+    legacy = _LegacyManager([("b", broken)])
+    comp.mcp_manager = legacy  # type: ignore[assignment]
+
+    report = await comp.arefresh_mcp_skills()
+    assert report.status is SkillRefreshStatus.ALL_SERVERS_FAILED
+    assert report.servers[0].outcome.kind is SkillServerOutcomeKind.FAILED
+    assert report.skills_registered == ()
+
+
 def test_public_result_is_exported_from_host_surface() -> None:
     from a2c_smcp.computer import SkillRefreshResult as HostResult
     from a2c_smcp.computer.skills import SkillRefreshResult as SkillsResult
@@ -983,6 +1023,10 @@ async def test_async_usable_probe_not_coerced_and_skips_orphan(tmp_path: Path) -
     comp.mcp_manager = mgr  # type: ignore[assignment]
     _seed_ref(comp, name="mcp:a:kept", source="mcp:a", uri="skill://a/kept")
 
+    # 直接锁住探针契约：async 面 → (None, True)，绝不 bool(coroutine)。
+    assert comp._probe_usable_client(mgr, "a") == (None, True)
+    assert comp._manager_usable_client_state(mgr, "a") is None
+
     report = await comp.arefresh_mcp_skills_for("a")
     assert comp.skill_registry.is_orphan("mcp:a:kept") is False
     assert report.status is SkillRefreshStatus.ALL_SERVERS_FAILED
@@ -990,19 +1034,26 @@ async def test_async_usable_probe_not_coerced_and_skips_orphan(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_exception_error_redacts_validation_and_scp_like(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from pydantic import BaseModel, ValidationError
+    import logging
+
+    from pydantic import BaseModel, ConfigDict, ValidationError
+
+    secret_key = "https://alice:s3cret@host/repo"
 
     class _M(BaseModel):
+        model_config = ConfigDict(extra="forbid")
         x: int
 
     try:
-        _M(x="https://alice:s3cret@host/repo")
+        _M.model_validate({"x": 1, secret_key: 2})
     except ValidationError as exc:
         validation_exc: Exception = exc
     else:  # pragma: no cover
         raise AssertionError("expected ValidationError")
+    # 前提：loc key 确实携带凭据（普通字段向量不判别）。
+    assert "s3cret" in str(validation_exc)
 
     async def _raise(exc: Exception, *args: Any, **kwargs: Any) -> Any:
         raise exc
@@ -1012,16 +1063,19 @@ async def test_exception_error_redacts_validation_and_scp_like(
     mgr.set_source("a", pairs=[], token=(object(), 1))
     comp.mcp_manager = mgr  # type: ignore[assignment]
 
+    caplog.set_level(logging.ERROR)
     monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", lambda *a, **k: _raise(validation_exc))
     report = await comp.arefresh_mcp_skills()
     assert report.error is not None
-    assert "s3cret" not in report.error, "ValidationError 不得回显 input_value"
+    assert "alice" not in report.error and "s3cret" not in report.error, "loc key 凭据不得回显"
+    assert "alice" not in caplog.text and "s3cret" not in caplog.text, "错误日志不得泄漏 loc key 凭据"
 
+    caplog.clear()
     scp_exc = RuntimeError("git clone failed: alice:s3cret@host:repo.git")
     monkeypatch.setattr(computer_mod, "stage_mcp_skills_ex", lambda *a, **k: _raise(scp_exc))
     report = await comp.arefresh_mcp_skills()
     assert report.error is not None
-    assert "s3cret" not in report.error, "scp-like 凭据必须脱敏"
+    assert "s3cret" not in report.error and "s3cret" not in caplog.text, "scp-like 凭据必须脱敏"
 
 
 def test_refresh_result_is_frozen_and_json_serializable() -> None:

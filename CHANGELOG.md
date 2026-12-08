@@ -936,8 +936,9 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   （文件保留），返回 `INACTIVE` + `SUCCESS_EMPTY`；`INACTIVE` 行只用于该 scoped 分支与全量未尝试的已知
   来源。**行为差异在 A**：Python 按协议 @be080ac 对能力缺失保留既有 refs（rust #311 会移除），B 不改该行为。
 - **降级与取消**：旧式 duck-typed manager（无详细枚举面）用 staging 的 `registered_by_source` /
-  `failed_by_source` 合成 per-source 行——物化失败报 `PARTIAL_SUCCESS`，不冒充完整成功；无失败时仍按
-  活跃集合报 SUCCESS / SUCCESS_EMPTY，不误报 SUPERSEDED。整轮异常（非取消）降级为 PARTIAL_SUCCESS /
+  `failed_by_source` 合成 per-source 行——有成功源 + 物化失败 → `PARTIAL_SUCCESS`，全失败 → 
+  `ALL_SERVERS_FAILED`，不冒充完整成功；无失败时仍按活跃集合报 SUCCESS / SUCCESS_EMPTY，不误报
+  SUPERSEDED。整轮异常（非取消）降级为 PARTIAL_SUCCESS /
   ALL_SERVERS_FAILED；**孤儿→活跃恢复计入 `registry_changed`**（技能已重新可见，必须补发
   `server:update_skills`）；`error` 统一 `sanitize_refresh_message`（脱敏 + 统一上限截断），错误日志按
   #263 先脱敏再附净化 traceback。`CancelledError` 原样传播——锁释放、已提交部分保留，下一轮按成功全量
