@@ -917,10 +917,36 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   换入**，失败不破坏既有包，并在下次刷新时自愈两段 rename 的崩溃残留（`.old-*` → final）；单子资源
   `resources/read` 设 30s 上限，挂死 server 不永久占住刷新单飞锁。
 - **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁不做（单写者假设；
-  registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果
-  （`SkillRefreshResult`）留待后续（B）。若未来新增 MCP 传输层自动重连，再评估孤儿去抖窗口。
+  registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果见下节（B）。
+  若未来新增 MCP 传输层自动重连，再评估孤儿去抖窗口。
 - **已知上游限制**：Python `mcp` stdio reader 在 EOF 时正常返回、不会取消 host task，故真实子进程
   被杀后 keep-alive 不会被动收敛；测试以真实状态机迁移 `aerror()` 覆盖孤儿链路。
+
+### Added（#317 B 公共结构化 MCP SKILL 刷新结果）
+
+- **公共异步 API**：`Computer.arefresh_mcp_skills()`（全量）/ `Computer.arefresh_mcp_skills_for(bundle_id)`
+  （定向）等待完成并返回 `SkillRefreshResult`——宿主可区分成功空集 / 完整成功 / 部分失败 / 整体失败 /
+  `UNAVAILABLE` / `SUPERSEDED`，错误按 `bundle_id` 定位（`SkillServerRefresh.materialization_failures`
+  含 URI 与已脱敏短因由）。仅覆盖 `mcp:` 源；user / marketplace 不动。与后台生命周期刷新共用单飞锁
+  （串行），集合变化时经既有 debouncer 发 `server:update_skills`。
+- **状态口径**（与 rust-sdk PR #311 一致）：`NO_RESOURCES_CAPABILITY` 计为 completed（「该 source 无 SKILL
+  通道」不是刷新失败；per-server 仍如实区分）；枚举失败与**已尝试但会话不可用**（`CLIENT_UNAVAILABLE`）
+  按 `Failed` 计入整体失败；单技能物化失败 → 部分成功；「无成功明细但仍有活跃 ref」→ `SUPERSEDED`
+  （不误报成功空集）。定向刷新**确认不可用**的 bundle → **不枚举**，既有技能按精确 source 标孤儿
+  （文件保留），返回 `INACTIVE` + `SUCCESS_EMPTY`；`INACTIVE` 行只用于该 scoped 分支与全量未尝试的已知
+  来源。**行为差异在 A**：Python 按协议 @be080ac 对能力缺失保留既有 refs（rust #311 会移除），B 不改该行为。
+- **降级与取消**：旧式 duck-typed manager（无详细枚举面）用 staging 的 `registered_by_source` /
+  `failed_by_source` 合成 per-source 行——有成功源 + 物化失败 → `PARTIAL_SUCCESS`，全失败 → 
+  `ALL_SERVERS_FAILED`，不冒充完整成功；无失败时仍按活跃集合报 SUCCESS / SUCCESS_EMPTY，不误报
+  SUPERSEDED。整轮异常（非取消）降级为 PARTIAL_SUCCESS /
+  ALL_SERVERS_FAILED；**孤儿→活跃恢复计入 `registry_changed`**（技能已重新可见，必须补发
+  `server:update_skills`）；`error` 统一 `sanitize_refresh_message`（脱敏 + 统一上限截断），错误日志按
+  #263 先脱敏再附净化 traceback。`CancelledError` 原样传播——锁释放、已提交部分保留，下一轮按成功全量
+  列表收敛；物化阶段取消也会清理 `.staging-*`。公共 API 不加隐藏超时（调用方可自行 `asyncio.wait_for`）。
+- **类型面**：`a2c_smcp.computer` 与 `a2c_smcp.computer.skills` 导出 `SkillRefreshResult` /
+  `SkillRefreshStatus` / `SkillRefreshScope` / `SkillServerRefresh` / `SkillServerOutcome` /
+  `SkillServerOutcomeKind` / `SkillMaterializationFailure`。staging 结果新增 `failed_by_source`
+  （按 bundle 的失败 URI/因由；`failed_uris` 语义不变；代际翻转只进 `failed_uris`，不记物化失败）。
 
 ### Fixed（#304 item 3 settings 路径判据收尾）
 

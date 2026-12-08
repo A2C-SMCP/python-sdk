@@ -58,6 +58,15 @@ from a2c_smcp.computer.skills.naming import (
     synthesize_mcp_name,
     synthesize_user_name,
 )
+from a2c_smcp.computer.skills.refresh import (
+    SkillMaterializationFailure,
+    SkillRefreshResult,
+    SkillRefreshScope,
+    SkillRefreshStatus,
+    SkillServerOutcome,
+    SkillServerOutcomeKind,
+    SkillServerRefresh,
+)
 from a2c_smcp.computer.skills.registry import SkillRegistry
 from a2c_smcp.computer.skills.resource import (
     DEFAULT_SKILL_MIME,
@@ -127,6 +136,14 @@ __all__ = [
     "synthesize_user_name",
     # registry
     "SkillRegistry",
+    # refresh（#317 B：公共结构化 mcp SKILL 刷新结果）
+    "SkillMaterializationFailure",
+    "SkillRefreshResult",
+    "SkillRefreshScope",
+    "SkillRefreshStatus",
+    "SkillServerOutcome",
+    "SkillServerOutcomeKind",
+    "SkillServerRefresh",
     # sandbox
     "DEFAULT_SKILL_FILE",
     "FORBIDDEN_SKILL_FILES",

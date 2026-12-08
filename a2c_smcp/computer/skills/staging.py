@@ -80,7 +80,7 @@ import uuid
 import zipfile
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -538,12 +538,15 @@ class StageMcpSkillsResult:
         skipped_sources: 因 ``source_guard`` 失配而整源跳过的 bundle_id。
         failed_uris: 根级物化/收尾失败的 root URI——调用方须保留这些 URI 对应的既有 active ref
             （瞬时失败不得误孤儿，且旧包未被破坏）。
+        failed_by_source: #317 B：按 bundle_id 定位的失败明细 ``(root_uri, 脱敏短因由)``。
+            ``source_guard`` 翻转为 SUPERSEDED，不计入此字段（只保留在 ``failed_uris``）。
     """
 
     registered: list[str]
     registered_by_source: dict[str, list[str]]
     skipped_sources: set[str]
     failed_uris: set[str]
+    failed_by_source: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
 
 
 async def stage_mcp_skills(
@@ -607,6 +610,8 @@ async def stage_mcp_skills_ex(
     registered_by_source: dict[str, list[str]] = {}
     skipped_sources: set[str] = set()
     failed_uris: set[str] = set()
+    # #317 B：按 bundle 的失败明细（uris 保持 raw 供对账匹配；message 在记录点单次脱敏）。
+    failed_by_source: dict[str, list[tuple[str, str]]] = defaultdict(list)
     seen_this_run: set[str] = set()  # 本 run 已处理的合成 name，用于真冲突检测（§1.5 保留先到者）
     # 循环变量刻意用 `bid` 而非 `bundle_id`：后者是本函数形参（单 server 过滤器），同名重绑定会让
     # 循环后任何对形参的读取静默拿到「最后一个 server 的 id」。
@@ -637,6 +642,10 @@ async def stage_mcp_skills_ex(
                     sanitize_path_for_diagnostics(coverer),
                 )
         source_names: list[str] = []
+
+        def _record_failure(uri: str, reason: str, _bid: str = bid) -> None:
+            failed_by_source[_bid].append((uri, reason))
+
         for res in roots:
             meta = dict(getattr(res, "meta", None) or {})
             mode = meta.get("source")  # _partition_roots 已保证 ∈ _MCP_SOURCE_MODES
@@ -648,47 +657,59 @@ async def stage_mcp_skills_ex(
                     "skill root URI has no path segment, skipped: %s",
                     sanitize_path_for_diagnostics(root_uri),
                 )
+                failed_uris.add(root_uri)
+                failed_by_source[bid].append((root_uri, "skill root URI has no path segment"))
                 continue
 
             # #317 原子物化：唯一 work 目录；失败不触碰既有 final 包。
             work = mcp_skill_dir(home, bid, f".staging-{uuid.uuid4().hex}-{leaf}")
             try:
-                if mode == "mounted":
-                    _materialize_mounted(meta, work)
-                elif mode == "archive":
-                    await _materialize_archive(meta, work, fetch)
-                else:  # resources
-                    subs = [r for r in resources if _is_under(str(r.uri), root_uri)]
-                    await _materialize_resources(partial(manager.read_resource, bid), root_uri, subs, work)
-            except Exception as e:
-                # #263：与 plugin 级兜底同款——`exc_info=True` 的 traceback 由 logging 直接渲染、无法脱敏。
-                logger.error(
-                    "materialize failed for %s (mode=%s): %s\n%s",
-                    sanitize_path_for_diagnostics(root_uri),
-                    mode,
-                    safe_exception_text(e),
-                    sanitize_text_for_diagnostics(
-                        redact_git_urls_in_text("".join(traceback.format_exception(type(e), e, e.__traceback__)))
-                    ),
-                )
-                shutil.rmtree(work, ignore_errors=True)
-                failed_uris.add(root_uri)  # 旧包保持原样 → 调用方保留既有 active ref
-                continue
+                try:
+                    if mode == "mounted":
+                        _materialize_mounted(meta, work)
+                    elif mode == "archive":
+                        await _materialize_archive(meta, work, fetch)
+                    else:  # resources
+                        subs = [r for r in resources if _is_under(str(r.uri), root_uri)]
+                        await _materialize_resources(partial(manager.read_resource, bid), root_uri, subs, work)
+                except Exception as e:
+                    # #263：与 plugin 级兜底同款——`exc_info=True` 的 traceback 由 logging 直接渲染、无法脱敏。
+                    logger.error(
+                        "materialize failed for %s (mode=%s): %s\n%s",
+                        sanitize_path_for_diagnostics(root_uri),
+                        mode,
+                        safe_exception_text(e),
+                        sanitize_text_for_diagnostics(
+                            redact_git_urls_in_text(
+                                "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                            )
+                        ),
+                    )
+                    failed_uris.add(root_uri)  # 旧包保持原样 → 调用方保留既有 active ref
+                    failed_by_source[bid].append(
+                        (root_uri, f"materialize failed (mode={mode}): {safe_exception_text(e)}")
+                    )
+                    continue
 
-            name = _finalize_and_register(
-                bid,
-                meta,
-                work,
-                root_uri,
-                home,
-                registry,
-                seen_this_run,
-                source_guard=source_guard,
-                failed_uris=failed_uris,
-            )
-            if name is not None:
-                registered.append(name)
-                source_names.append(name)
+                name = _finalize_and_register(
+                    bid,
+                    meta,
+                    work,
+                    root_uri,
+                    home,
+                    registry,
+                    seen_this_run,
+                    source_guard=source_guard,
+                    failed_uris=failed_uris,
+                    record_failure=_record_failure,
+                )
+                if name is not None:
+                    registered.append(name)
+                    source_names.append(name)
+            finally:
+                # CancelledError 不属 Exception：取消落在物化 await 上也必须清掉 `.staging-*`
+                # （成功换入后 work 已不存在，rmtree 是 no-op）。
+                shutil.rmtree(work, ignore_errors=True)
         if source_names:
             registered_by_source[bid] = source_names
     return StageMcpSkillsResult(
@@ -696,6 +717,7 @@ async def stage_mcp_skills_ex(
         registered_by_source=registered_by_source,
         skipped_sources=skipped_sources,
         failed_uris=failed_uris,
+        failed_by_source=dict(failed_by_source),
     )
 
 
@@ -780,24 +802,29 @@ def _finalize_and_register(
     *,
     source_guard: Callable[[str], bool] | None = None,
     failed_uris: set[str] | None = None,
+    record_failure: Callable[[str, str], None] | None = None,
 ) -> str | None:
     """读 frontmatter → 真冲突拒绝（落盘前）→ 注册前代际复核 → 原子换入 → register/update。
 
     失败返回 ``None``；若失败发生在换入前，work 目录被删除、旧包不动。``source_guard`` 在**同步注册
     提交前**再判一次：staging 期间 stop/restart 换代会在这里被拦下（不注册、不复活）。
+    ``record_failure``（#317 B）记录 ``(root_uri, 短因由)``；guard 翻转属 SUPERSEDED，只进
+    ``failed_uris`` 不调 ``record_failure``。
     """
 
-    def _fail() -> None:
+    def _fail(reason: str | None = None) -> None:
         shutil.rmtree(staged, ignore_errors=True)
         if failed_uris is not None:
             failed_uris.add(root_uri)
+        if reason is not None and record_failure is not None:
+            record_failure(root_uri, reason)
 
     skill_md = staged / SKILL_MD
     if not skill_md.is_file():
         logger.error(
             "staged SKILL missing %s, skipped: %s", SKILL_MD, sanitize_path_for_diagnostics(root_uri)
         )
-        _fail()
+        _fail(f"staged SKILL missing {SKILL_MD}")
         return None
 
     try:
@@ -809,14 +836,14 @@ def _finalize_and_register(
             sanitize_path_for_diagnostics(root_uri),
             safe_exception_text(e),
         )
-        _fail()
+        _fail(f"SKILL.md unreadable: {safe_exception_text(e)}")
         return None
     if not frontmatter.get("name") or not frontmatter.get("description"):
         logger.error(
             "SKILL.md frontmatter missing required 'name'/'description', skipped: %s",
             sanitize_path_for_diagnostics(root_uri),
         )
-        _fail()
+        _fail("SKILL.md frontmatter missing required 'name'/'description'")
         return None
 
     try:
@@ -827,7 +854,7 @@ def _finalize_and_register(
             sanitize_path_for_diagnostics(root_uri),
             sanitize_text_for_diagnostics(e.reason),
         )
-        _fail()
+        _fail(f"skill name synthesis failed: {sanitize_text_for_diagnostics(e.reason)}")
         return None
 
     # 真冲突（本 run 内两个不同 SKILL 合成同 name）必须在 rename 落盘前拒绝——否则会覆盖先到者的磁盘文件。
@@ -838,7 +865,7 @@ def _finalize_and_register(
             redact_git_urls_in_text(name),
             sanitize_path_for_diagnostics(root_uri),
         )
-        _fail()
+        _fail("duplicate synthesized SKILL name within staging run")
         return None
     seen_this_run.add(name)
 
@@ -849,7 +876,7 @@ def _finalize_and_register(
             bundle_id,
             redact_git_urls_in_text(name),
         )
-        _fail()
+        _fail()  # 代际翻转 = SUPERSEDED，不记物化失败
         return None
 
     # 包根目录名校正为 frontmatter.name（skill.md §4）；原子换入，失败不破坏旧包。
@@ -862,13 +889,17 @@ def _finalize_and_register(
             sanitize_path_for_diagnostics(root_uri),
             safe_exception_text(e),
         )
-        _fail()
+        _fail(f"atomic swap failed: {safe_exception_text(e)}")
         return None
 
     ref = _build_ref(name, bundle_id, frontmatter, meta, final, root_uri)
     # 本 run 已 seen 去重；此处 name in registry 必为跨 run 既存的同一 SKILL → update（刷新/孤儿恢复）
     ok = registry.register_or_update(ref)
-    return name if ok else None
+    if not ok:
+        # 跨源冲突 / 校验失败：包已换入但未注册；保留既有 ref（若有）并报告该 URI。
+        _fail("registry refused registration (name conflict or invalid ref)")
+        return None
+    return name
 
 
 # ── user 源 DropIn（就地发现，不 staging）/ user-source in-place DropIn ────────
