@@ -21,6 +21,15 @@ from a2c_smcp.computer.mcp_clients.oauth_types import (  # noqa: F401 — #179 �
     OAuthLaunch,
     OAuthStatus,
 )
+from a2c_smcp.computer.skills.refresh import (  # noqa: F401 — #317 B 宿主类型面
+    SkillMaterializationFailure,
+    SkillRefreshResult,
+    SkillRefreshScope,
+    SkillRefreshStatus,
+    SkillServerOutcome,
+    SkillServerOutcomeKind,
+    SkillServerRefresh,
+)
 from a2c_smcp.computer.socketio.client import AuthProvider, SMCPComputerClient  # noqa: F401 — #200 动态 auth provider 类型面
 
 __all__ = [
@@ -39,4 +48,12 @@ __all__ = [
     "OAuthFlowOutcome",
     "OAuthLaunch",
     "OAuthStatus",
+    # #317 B：公共结构化 MCP SKILL 刷新结果（`Computer.arefresh_mcp_skills*` 返回值）
+    "SkillMaterializationFailure",
+    "SkillRefreshResult",
+    "SkillRefreshScope",
+    "SkillRefreshStatus",
+    "SkillServerOutcome",
+    "SkillServerOutcomeKind",
+    "SkillServerRefresh",
 ]

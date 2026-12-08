@@ -16,6 +16,7 @@ SKILL staging（mcp 源）单元测试（v0.2.1 #59）
 - resources 模式文本 + 二进制（blob）子资源还原正确
 """
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -2326,6 +2327,7 @@ async def test_stage_ex_guard_flip_before_register_discards_new_package(tmp_path
 
     assert second.registered == []
     assert str(res.uri) in second.failed_uris
+    assert second.failed_by_source == {}, "代际翻转属 SUPERSEDED，不记物化失败"
     assert (pkg / "SKILL.md").is_file(), "旧包必须原样保留（原子物化）"
     assert reg.resolve("mcp:srv:my-skill") is not None, "旧注册保留（调用方按 failed_uris 不孤儿）"
 
@@ -2353,8 +2355,32 @@ async def test_stage_ex_materialize_failure_preserves_old_package_and_reports_ur
 
     assert out.registered == []
     assert str(res.uri) in out.failed_uris
+    assert len(out.failed_by_source["srv"]) == 1
+    failed_uri, failed_reason = out.failed_by_source["srv"][0]
+    assert failed_uri == str(res.uri)
+    assert "materialize failed" in failed_reason
     assert (pkg / "SKILL.md").is_file(), "失败不得破坏已物化的旧包"
     assert reg.resolve("mcp:srv:my-skill") is not None
+
+
+async def test_stage_ex_missing_skill_md_reports_per_source_failure(tmp_path: Path) -> None:
+    """失败根缺 SKILL.md：failed_uris + failed_by_source 均记录该 URI 与短因由。"""
+    mount = tmp_path / "mount"
+    mount.mkdir()  # 存在但无 SKILL.md
+    res = _root("skill://h/my-skill", {"source": "mounted", "mount_dir": str(mount)})
+    reg = SkillRegistry()
+    home = tmp_path / "home"
+    home.mkdir()
+    listing = _detailed_listing([("srv", res)], authoritative=("srv",))
+
+    out = await stage_mcp_skills_ex(FakeManager([]), reg, home, listing=listing)
+
+    assert out.registered == []
+    assert str(res.uri) in out.failed_uris
+    assert len(out.failed_by_source["srv"]) == 1
+    assert out.failed_by_source["srv"][0][0] == str(res.uri)
+    assert "missing" in out.failed_by_source["srv"][0][1].lower()
+    assert len(reg) == 0
 
 
 async def test_stage_ex_cleans_abandoned_staging_dirs(tmp_path: Path) -> None:
@@ -2420,6 +2446,28 @@ async def test_stage_ex_mid_materialize_failure_preserves_old_package_bytes(tmp_
     assert (pkg / "SKILL.md").read_bytes() == before_md, "失败不得以半写内容覆盖旧包"
     assert (pkg / "assets" / "logo.bin").read_bytes() == before_bin
     assert reg.resolve("mcp:srv:my-skill") is not None, "旧 ref 仍可读，无悬空 active"
+
+
+async def test_stage_ex_cancellation_during_materialize_cleans_work_dir(tmp_path: Path) -> None:
+    """CancelledError 落在物化 await 上 → work 目录仍须清理（不依赖下一轮自愈）。"""
+    root_uri = "skill://h/cancel-skill"
+    md_uri = f"{root_uri}/SKILL.md"
+    root = _root(root_uri, {"source": "resources"})
+    sub = Resource(uri=md_uri, name="SKILL.md")
+    pairs = [("srv", root), ("srv", sub)]
+    listing = _detailed_listing(pairs, authoritative=("srv",))
+    home = tmp_path / "home"
+
+    class _CancelReads(FakeManager):
+        async def read_resource(self, server: str, uri: str) -> ReadResourceResult:
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stage_mcp_skills_ex(_CancelReads(pairs, {}), SkillRegistry(), home, listing=listing)
+
+    bid_dir = home / "mcp" / "srv"
+    residue = list(bid_dir.glob(".staging-*")) if bid_dir.exists() else []
+    assert residue == [], "取消不得残留 .staging-* 目录"
 
 
 async def test_stage_ex_materialize_read_timeout_preserves_old_package(
