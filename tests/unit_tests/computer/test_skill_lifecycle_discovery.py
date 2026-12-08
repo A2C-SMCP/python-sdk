@@ -1020,6 +1020,103 @@ async def test_refresh_report_lists_fail_closed_dropped_skill(
     assert comp.skill_registry.resolve("mcp:a:other") is not None, "同 source 其它 skill 不受累"
 
 
+class _LegacyManager:
+    """旧式 duck-typed manager：只有 list_skill_resources（无 enumerate）→ detailed=False 降级报告。"""
+
+    def __init__(self, pairs: list[tuple[str, Resource]]) -> None:
+        self._pairs = pairs
+
+    async def list_skill_resources(self, bundle_id: str | None = None) -> list[tuple[str, Resource]]:
+        if bundle_id is None:
+            return list(self._pairs)
+        return [(bid, res) for bid, res in self._pairs if bid == bundle_id]
+
+    def get_server_config(self, bundle_id: str) -> SimpleNamespace:
+        return SimpleNamespace(name=bundle_id)
+
+
+@pytest.mark.asyncio
+async def test_legacy_report_lists_fail_closed_dropped_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 审查：legacy manager（detailed=False）同样须在 skills_removed 报告 fail-closed 丢弃的 name。"""
+    comp = _computer(tmp_path)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    other_src = tmp_path / "src-other"
+    other_src.mkdir(parents=True)
+    (other_src / "SKILL.md").write_text("---\nname: other\ndescription: other skill\n---\n# other\n", encoding="utf-8")
+    other = Resource(uri="skill://a/other", name="other", _meta={"source": "mounted", "mount_dir": str(other_src)})
+    comp.mcp_manager = _LegacyManager([("a", res), ("a", other)])  # type: ignore[assignment]
+    await comp._restage_mcp_skills()
+    assert comp.skill_registry.resolve("mcp:a:demo") is not None
+
+    real_rename = Path.rename
+
+    def flaky_rename(self: Path, target: str | Path) -> Path:
+        tgt = Path(target)
+        if self.name.startswith(".staging-") and tgt.name == "demo":
+            raise OSError("work->final failure")
+        if self.name.startswith(".old-") and self.name.endswith("-demo"):
+            raise OSError("rollback failure")
+        return real_rename(self, tgt)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+
+    result = await comp.arefresh_mcp_skills()
+
+    assert "mcp:a:demo" in result.skills_removed, "legacy 降级报告同样不得漏报 fail-closed 丢弃"
+    assert result.registry_changed is True
+    assert comp.skill_registry.resolve("mcp:a:other") is not None
+
+
+@pytest.mark.asyncio
+async def test_lazy_timeout_during_external_round_emits_after_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323 审查：真实时序——慢外部全量轮持锁在途 → lazy 超时 → 释放后 MUST 补发并清标记（§4.4）。
+
+    该外部轮本身无 registry 变化（同内容），补发只能来自 ``_settle_skill_refresh_notifications``
+    对「本轮覆盖的超时来源」的结算，而非 ``outcome.notify``。
+    """
+    comp = _computer(tmp_path)
+    token_old = (object(), 1)
+    token_new = (object(), 2)
+    res = _mounted("skill://a/demo", tmp_path / "src-a")
+    mgr = _DetailedManager()
+    mgr.set_source("a", pairs=[("a", res)], token=token_old)
+    comp.mcp_manager = mgr  # type: ignore[assignment]
+    await comp._restage_mcp_skills()  # 基线注册（discovered token = old）
+    revision = comp.skill_registry.revision
+    notified = _spy_notify(comp, monkeypatch)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowManager(_DetailedManager):
+        async def enumerate_skill_resources(self, bundle_id: str | None = None) -> SkillResourceEnumeration:
+            started.set()
+            await release.wait()
+            return self.full_listing
+
+    slow = _SlowManager()
+    slow.set_source("a", pairs=[("a", res)], token=token_new)  # 新 token → lazy 需要覆盖该源
+    comp.mcp_manager = slow  # type: ignore[assignment]
+
+    external = asyncio.create_task(comp._on_resource_list_changed_skills())  # list_changed 外部全量轮
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    await comp.aensure_skills_discovered(timeout=0.01)  # 等待该外部轮超时 → 标记 {"a"}
+    assert "a" in comp._skill_notify_on_complete
+    assert comp.skill_registry.revision == revision
+
+    release.set()
+    await external
+
+    assert comp.skill_registry.revision == revision, "外部轮无 registry 变化（补发不得来自 changed）"
+    assert notified, "覆盖轮完成后 MUST 补发 server:update_skills（惰性超时，§4.4）"
+    assert comp._skill_notify_on_complete == set(), "覆盖来源的待补发标记须在结算后清除"
+
+
 @pytest.mark.asyncio
 async def test_partial_failure_round_still_notifies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

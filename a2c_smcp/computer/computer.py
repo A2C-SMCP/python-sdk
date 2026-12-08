@@ -1332,6 +1332,9 @@ class Computer(BaseComputer[PromptSession]):
             return []
         scopes = {bundle_id} if bundle_id is not None else None
         outcome = await self._run_skill_refresh(scopes)
+        # 不变量（#323）：从 `_run_skill_refresh` 释放单飞锁到本结算之间**不得引入 await**——等待该锁
+        # 的惰性调用者（`_await_skill_refresh_lock`）依赖「外部轮先结算、其获锁流程后运行」的时序，
+        # 否则 `_skill_notify_on_complete` 的覆盖结算可能晚于等待者返回（见该方法的 docstring）。
         self._settle_skill_refresh_notifications(outcome)
         return outcome.registered
 
@@ -1645,6 +1648,7 @@ class Computer(BaseComputer[PromptSession]):
                         result=result,
                         revision_before=revision_before,
                         orphaned=legacy_orphaned,
+                        removed_by_source=removed_by_source,
                     )
             return _SkillRefreshOutcome(
                 registered=result.registered,
@@ -1795,12 +1799,13 @@ class Computer(BaseComputer[PromptSession]):
         result: StageMcpSkillsResult,
         revision_before: int,
         orphaned: Sequence[str],
+        removed_by_source: Mapping[str, list[str]],
     ) -> SkillRefreshResult:
         """旧式 duck-typed manager 的降级报告：无 per-source 枚举状态，但有 staging 失败明细。
 
         用 ``registered_by_source`` + ``failed_by_source`` 合成 per-source 行：有注册 → SUCCESS（附
         materialization_failures），failure-only → FAILED。全失败 → ``ALL_SERVERS_FAILED``，混合 →
-        ``PARTIAL_SUCCESS``，不冒充完整成功。
+        ``PARTIAL_SUCCESS``，不冒充完整成功。``removed_by_source``（#323）含 fail-closed 丢弃的 name。
         """
         scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
         bundle_id = None if scopes is None else next(iter(scopes), None)
@@ -1830,9 +1835,11 @@ class Computer(BaseComputer[PromptSession]):
                         resources=resources_by_bid.get(bid, 0) if registered else 0,
                     ),
                     skills_registered=tuple(sorted(registered)),
+                    skills_removed=tuple(sorted(removed_by_source.get(bid, ()))),
                     materialization_failures=failures_by_bid.get(bid, ()),
                 )
             )
+        removed = tuple(sorted(name for names in removed_by_source.values() for name in names))
         if rows:
             return build_report(
                 scope=scope,
@@ -1840,6 +1847,7 @@ class Computer(BaseComputer[PromptSession]):
                 servers=rows,
                 active_skill_count=self._active_mcp_skill_count(scopes),
                 registry_changed=changed,
+                skills_removed=removed,
                 skills_orphaned=tuple(sorted(orphaned)),
             )
         return build_report(
@@ -1850,6 +1858,7 @@ class Computer(BaseComputer[PromptSession]):
             registry_changed=changed,
             detailed=False,
             skills_registered=tuple(sorted(result.registered)),
+            skills_removed=removed,
             skills_orphaned=tuple(sorted(orphaned)),
         )
 
@@ -2057,9 +2066,12 @@ class Computer(BaseComputer[PromptSession]):
     async def _await_skill_refresh_lock(self, timeout: float, needed: set[str]) -> None:
         """有界等待单飞锁释放（外部在途轮次完成）；超时把 ``needed`` 登记为待补发来源。
 
-        #323：成功获锁**不清** ``_skill_notify_on_complete``——外部轮在释放锁前已由
+        #323：成功获锁**不清** ``_skill_notify_on_complete``——外部轮由
         :meth:`_settle_skill_refresh_notifications` 按「**实际覆盖**的超时来源」结算；此处盲清会把
         未被该轮覆盖的来源一并丢弃（§4.4 的 MUST 补发将永久丢失）。标记只由覆盖轮结算。
+        时序依据：结算发生在 ``_run_skill_refresh`` 释放锁**之后、同一事件循环步内**（调用方
+        :meth:`_restage_mcp_skills` 在两者之间无 await），因此本方法获锁成功时覆盖轮必已结算完毕；
+        该「无 await」不变量由 `_restage_mcp_skills` 的注释显式守护。
         """
         acquired = False
         try:
@@ -2087,8 +2099,10 @@ class Computer(BaseComputer[PromptSession]):
         部分结果保留，下一次刷新按成功全量列表收敛。宿主可自行 ``asyncio.wait_for`` 加预算（本 API
         不加隐藏超时；单 source 枚举/单子资源读取已分别有 30s 上界）。
 
-        说明 / Note: 本方法只与本轮注册表变更结算通知；调用前已置脏的 lifecycle 后台 pending **不被
-        吞并**——公共轮之后可能再枚举一次（单飞保证不并发，通知经去抖合并，无重复 wire）。
+        说明 / Note: 本方法按 :meth:`_settle_skill_refresh_notifications` 结算本轮的 wire 通知——
+        registry 真实变化 / eager force / lazy 超时补发（本轮覆盖的超时来源；§4.4）；调用前已置脏的
+        lifecycle 后台 pending **不被吞并**——公共轮之后可能再枚举一次（单飞保证不并发，通知经去抖
+        合并，无重复 wire）。
         """
         return await self._askill_refresh_report(None)
 
