@@ -55,7 +55,7 @@ from a2c_smcp.computer.cli.commands import (
     settings_axes_of,
 )
 from a2c_smcp.computer.cli.progress import clone_spinner
-from a2c_smcp.computer.cli.utils import console, display_exception, display_text
+from a2c_smcp.computer.cli.utils import console, display_exception, display_repr, display_text
 from a2c_smcp.computer.inputs.plugin_pool import load_plugin_inputs
 from a2c_smcp.computer.mcp_clients.model import MCPServerInput
 from a2c_smcp.computer.settings.installer import (
@@ -223,7 +223,7 @@ def _inject_inputs_collision_safe(comp: Any, inputs: list[MCPServerInput], *, so
         if kept:
             detail += f"；{escape(', '.join(repr(i) for i in kept_safe))}（池内既有，未受影响 / already in pool, untouched）"
         console.print(  # markup-safe: detail 在上一行构造处已逐段 escape
-            f"[red]❌ {escape(source)}: 以下 input id 均映射到同一环境变量名 {escape(repr(name_safe))} —— {detail}。"
+            f"[red]❌ {escape(source)}: 以下 input id 均映射到同一环境变量名 {display_repr(name_safe)} —— {detail}。"
             "请改 id 消歧 / input ids collide on one env var name; rename to disambiguate[/red]",
         )
     for inp in inputs:
@@ -359,7 +359,7 @@ async def run_governance_remount(
         # 被 `reconcile_governance` 的 per-server 兜底吞成 WARN——server 已挂（start=False）却永不批量启动，
         # 且成功行丢失（复审 🟡1，同为既存缺陷）。
         console.print(
-            f"[green]✓ restored bundled MCP server {escape(repr(cfg.name))} "
+            f"[green]✓ restored bundled MCP server {display_repr(cfg.name)} "
             f"(plugin {escape(str(record.plugin_id))})[/green]",
         )
 
@@ -407,7 +407,7 @@ def _print_satisfied_deps(satisfied: list[str]) -> None:
     """
     for bundle_id in satisfied:
         console.print(
-            f"[cyan]ℹ dependency satisfied: MCP server {escape(repr(bundle_id))} already exists locally; this plugin reuses it "
+            f"[cyan]ℹ dependency satisfied: MCP server {display_repr(bundle_id)} already exists locally; this plugin reuses it "
             f"rather than creating a new one. Configs reconcile by scope precedence. Uninstalling this plugin will "
             f"not remove it.[/cyan]",
         )
@@ -760,7 +760,7 @@ async def plugin_gc(
                 residual.append(pid)
         except Exception as e:  # noqa: BLE001 - 单条失败降级不阻断其余（OSError/锁竞争等，隔离审查 🟡#2）
             if not json_output:
-                console.print(f"[yellow]⚠ prune {escape(repr(pid))} failed: {display_exception(e)}[/yellow]")
+                console.print(f"[yellow]⚠ prune {display_repr(pid)} failed: {display_exception(e)}[/yellow]")
             logger.warning("plugin gc: prune %r failed: %s", pid, e)
 
     if json_output:
@@ -812,7 +812,7 @@ def _server_name_for_display(name: str) -> str:
     挂载/摘除/提示）。干净名与旧 ``{name!r}`` 的渲染逐字一致。
     Display-safe server name: repr keeps control chars visible, escape neutralizes rich markup.
     """
-    return escape(repr(name))
+    return display_repr(name)
 
 
 async def run_mcp_approval(

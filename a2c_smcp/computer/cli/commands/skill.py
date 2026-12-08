@@ -24,7 +24,7 @@ from typing import Any
 from rich.markup import escape
 
 from a2c_smcp.computer.cli.commands import flag_value, print_unknown_subcommand
-from a2c_smcp.computer.cli.utils import console, display_text
+from a2c_smcp.computer.cli.utils import console, display_repr, display_text
 from a2c_smcp.computer.skills.home import SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER
 from a2c_smcp.computer.skills.registry import SkillRegistry
 
@@ -41,7 +41,7 @@ def skill_list(registry: SkillRegistry, *, source: str | None = None, json_outpu
     """跨源列出当前可见 SKILL（name / source / enabled / orphan），``source`` ∈ {mp,mcp,user} 过滤 / List skills。"""
     want = _SOURCE_ALIAS.get(source) if source else None
     if source and want is None:
-        console.print(f"[yellow]unknown --source {escape(repr(source))} (expected mp|mcp|user)[/yellow]")
+        console.print(f"[yellow]unknown --source {display_repr(source)} (expected mp|mcp|user)[/yellow]")
         return 1
 
     rows: list[dict[str, Any]] = []
@@ -83,7 +83,7 @@ def skill_info(registry: SkillRegistry, name: str, *, json_output: bool = False)
         if json_output:
             console.print_json(data={"error": f"unknown skill: {name}"})
         else:
-            console.print(f"[red]✗ unknown skill: {escape(repr(name))}[/red]")
+            console.print(f"[red]✗ unknown skill: {display_repr(name)}[/red]")
         return 1
     found["orphan"] = orphaned
     found["enabled"] = not orphaned
@@ -124,7 +124,7 @@ async def rebuild_registry(home: Path, env: Mapping[str, str] | None) -> SkillRe
         except MarketplaceNameChangeError as e:
             # #260/§5.14：重建路径观测到清单改名 → 拒绝且不换内容；跳过该源（不阻断其余源的重建）。
             # 账本键可被手编，rich 标记须转义（#263 教训：不可信文本进 console 会变 MarkupError）。
-            console.print(f"[yellow]! marketplace {escape(repr(nm))} skipped: {escape(e.reason)}[/yellow]")
+            console.print(f"[yellow]! marketplace {display_repr(nm)} skipped: {escape(e.reason)}[/yellow]")
     stage_user_skills(reg, home)
     return reg
 

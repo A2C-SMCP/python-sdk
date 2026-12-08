@@ -49,6 +49,9 @@ DISPLAY = "a2c_smcp/computer/utils/display.py"
 CLI_IO = "a2c_smcp/computer/inputs/cli_io.py"
 INTERACTIVE = "a2c_smcp/computer/cli/interactive_impl.py"
 MAIN = "a2c_smcp/computer/cli/main.py"
+DIAGNOSTICS = "a2c_smcp/utils/diagnostics.py"
+DISPLAY_CHARS = "a2c_smcp/utils/display_chars.py"
+GUARD = "tests/unit_tests/computer/cli/test_markup_guard.py"
 
 T_GUARD = "tests/unit_tests/computer/cli/test_markup_guard.py::TestMarkupGuard::test_all_cli_print_sinks_are_escape_safe"
 T_SAFETY = "tests/unit_tests/computer/cli/test_markup_safety.py"
@@ -88,6 +91,30 @@ T_HELPER_EXC = (
 T_HELPER_REPL = (
     "tests/unit_tests/computer/cli/test_markup_guard.py::TestSingleExitBodies::test_repl_failure_line_keeps_redaction_and_escape"
 )
+T_REPR_EXACT = T_SAFETY + "::TestDisplayRepr::test_matches_escape_repr_for_ordinary_values"
+T_REPR_ORDER = T_SAFETY + "::TestDisplayRepr::test_repr_happens_before_escape"
+T_REPR_CUSTOM = T_SAFETY + "::TestDisplayRepr::test_custom_repr_controls_are_scrubbed"
+T_REPR_BODY = GUARD + "::TestSingleExitBodies::test_display_repr_body_keeps_repr_before_escape"
+T_WIDTH_WIDE = T_SAFETY + "::TestDisplayWidthPrecision::test_counts_wide_and_combining_cells"
+T_WIDTH_RENDERED = T_SAFETY + "::TestDisplayWidthPrecision::test_matches_rendered_width_for_backslash_and_markup"
+T_WIDTH_TAB = T_SAFETY + "::TestDisplayWidthPrecision::test_tab_is_documented_limitation"
+T_GUARD_CHANNELS = GUARD + "::TestGuardAdditionalMarkupChannels::test_rule_status_input_sinks_are_flagged"
+T_GUARD_REBINDING = GUARD + "::TestGuardImportRebinding::test_unsafe_rebinding_is_flagged"
+T_GUARD_SAFE_REBINDING = GUARD + "::TestGuardImportRebinding::test_safe_scoped_imports_are_not_flagged"
+T_GUARD_BAD_SHAPES = GUARD + "::TestGuardDetectsKnownBadShapes::test_known_bad_shape_is_flagged"
+T_REPL_LOC = T_REPL_REDACTION + "::test_repl_failure_line_redacts_userinfo_in_validation_loc"
+T_DIAG_LOC = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_redacts_userinfo_in_validation_loc"
+T_DIAG_BIDI_LOC = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_scrubs_bidi_in_validation_loc"
+T_DIAG_PROSE = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_scrubs_bidi_in_generic_prose"
+T_DIAG_LOG_SINK = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_bidi_scrubbed_at_real_log_sink"
+T_DIAG_DEFAULT = "tests/unit_tests/utils/test_diagnostics.py::test_pydantic_error_text_redacts_loc_by_default"
+T_PLUGIN_POOL = (
+    "tests/unit_tests/computer/inputs/test_plugin_inputs_prefix.py::test_plugin_input_validation_warning_redacts_credential_loc_key"
+)
+T_GUARD_CLASS_SCOPE = GUARD + "::TestGuardClassScope"
+T_SCRUB_RANGES = (
+    "tests/unit_tests/computer/settings/test_schema.py::TestScrubDiagnosticChars::test_replaces_bidi_and_line_separators"
+)
 
 
 @dataclass(frozen=True)
@@ -111,7 +138,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         "M3 单一出口 display_exception 去掉 markup 转义",
         ((DISPLAY, "    return escape(_scrub_spoofing_chars(exception_text(exc)))", "    return exception_text(exc)"),),
-        (T_SINGLE_EXIT_EXC, T_HELPER_EXC, T_EXC_BIDI, T_EXC_BIDI_LOC),
+        (T_SINGLE_EXIT_EXC, T_HELPER_EXC),
     ),
     Mutation(
         "M4 单一出口 display_exception 回退 str(exc)（丢脱敏）",
@@ -223,7 +250,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         "M14 help 未知 namespace 回退 !r（repr 不防 markup）",
-        ((HELP, "unknown namespace: {escape(repr(namespace))} (try 'help')", "unknown namespace: {namespace!r} (try 'help')"),),
+        ((HELP, "unknown namespace: {display_repr(namespace)} (try 'help')", "unknown namespace: {namespace!r} (try 'help')"),),
         (T_HELP, T_GUARD),
     ),
     Mutation(
@@ -231,7 +258,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 MARKETPLACE,
-                '            f"[yellow]! added {escape(repr(final_name))} but failed to persist its trust entry: ',
+                '            f"[yellow]! added {display_repr(final_name)} but failed to persist its trust entry: ',
                 '            f"[yellow]! added {escape(final_name)!r} but failed to persist its trust entry: ',
             ),
         ),
@@ -283,7 +310,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (T_GUARD, T_PICKER),
     ),
     Mutation(
-        "M20 display_exception 去 Cf 清洗（方向覆写直通）",
+        "M20 display_exception 去 Cf 清洗（幂等防线退化）",
         (
             (
                 DISPLAY,
@@ -291,7 +318,7 @@ MUTATIONS: tuple[Mutation, ...] = (
                 "    return escape(exception_text(exc))",
             ),
         ),
-        (T_EXC_BIDI, T_EXC_BIDI_LOC),
+        (T_HELPER_EXC,),
     ),
     Mutation(
         "M21 dangling 行外层方括号不转义（reason 被当标签吞掉）",
@@ -318,15 +345,16 @@ MUTATIONS: tuple[Mutation, ...] = (
         (T_MP_LEDGER,),
     ),
     Mutation(
-        "M23 列宽按转义后长度算（可见列错位）",
+        "M23 列宽回退 len() 近似（CJK / 反斜杠错位）",
         (
             (
                 DISPLAY,
+                "    return cell_len(Text.from_markup(display_text(value)).plain)",
+                "    text = _scrub_spoofing_chars(str(value))\n"
                 "    return len(_escape_controls_keep_whitespace(text))",
-                "    return len(text)",
             ),
         ),
-        (T_WIDTH, T_WIDTH_CTRL, T_WIDTH_CALLSITE),
+        (T_WIDTH_WIDE, T_WIDTH_RENDERED, T_WIDTH_TAB),
     ),
     Mutation(
         "M24 删掉 _padding 生产调用点（只留 helper 自证）",
@@ -339,6 +367,178 @@ MUTATIONS: tuple[Mutation, ...] = (
             ),
         ),
         (T_WIDTH_CALLSITE,),
+    ),
+    Mutation(
+        "M25 display_repr 去 markup 转义（回退裸 repr）",
+        ((DISPLAY, "    return display_text(repr(value))", "    return repr(value)"),),
+        (T_REPR_EXACT, T_REPR_ORDER, T_REPR_CUSTOM, T_REPR_BODY),
+    ),
+    Mutation(
+        "M26 display_repr 顺序反转（escape 后再 repr）",
+        ((DISPLAY, "    return display_text(repr(value))", "    return repr(display_text(value))"),),
+        (T_REPR_EXACT, T_REPR_ORDER, T_REPR_BODY),
+    ),
+    Mutation(
+        "M28 守卫 console.rule 通道失效",
+        (
+            (
+                GUARD,
+                '_CONSOLE_TEXT_METHODS = {"rule": "title", "status": "status", "input": "prompt"}',
+                '_CONSOLE_TEXT_METHODS = {"status": "status", "input": "prompt"}',
+            ),
+        ),
+        (T_GUARD_CHANNELS,),
+    ),
+    Mutation(
+        "M29 守卫 console.status 通道失效",
+        (
+            (
+                GUARD,
+                '_CONSOLE_TEXT_METHODS = {"rule": "title", "status": "status", "input": "prompt"}',
+                '_CONSOLE_TEXT_METHODS = {"rule": "title", "input": "prompt"}',
+            ),
+        ),
+        (T_GUARD_CHANNELS,),
+    ),
+    Mutation(
+        "M30 守卫 console.input 通道失效",
+        (
+            (
+                GUARD,
+                '_CONSOLE_TEXT_METHODS = {"rule": "title", "status": "status", "input": "prompt"}',
+                '_CONSOLE_TEXT_METHODS = {"rule": "title", "status": "status"}',
+            ),
+        ),
+        (T_GUARD_CHANNELS,),
+    ),
+    Mutation(
+        "M31 绑定收集把任何 ImportFrom 都当安全（复现同名重绑定假阴）",
+        (
+            (
+                GUARD,
+                "self._bind(alias.asname or alias.name, node, safe=alias.name in allowed)",
+                "self._bind(alias.asname or alias.name, node, safe=True)",
+            ),
+        ),
+        (T_GUARD_REBINDING,),
+    ),
+    Mutation(
+        "M32 诊断面显式码位表失效",
+        (
+            (
+                DISPLAY_CHARS,
+                "    return any(low <= code <= high for low, high in DIAGNOSTIC_UNSAFE_RANGES)",
+                "    return False",
+            ),
+        ),
+        (T_SCRUB_RANGES, "tests/unit_tests/utils/test_display_chars.py::test_both_criteria_scrub_explicit_ranges_to_space"),
+    ),
+    Mutation(
+        "M33 展示面 spoofing 判据失效",
+        (
+            (
+                DISPLAY_CHARS,
+                "    return unicodedata.category(ch) in SPOOFING_CATEGORIES",
+                "    return False",
+            ),
+        ),
+        (T_EXC_BIDI, T_EXC_BIDI_LOC),
+    ),
+    Mutation(
+        "M34 守卫忽略函数体绑定（lazy-import 场景失效）",
+        (
+            (
+                GUARD,
+                "        bind_arguments(scope.args)\n"
+                "        for statement in scope.body:\n"
+                "            collector.visit(statement)\n"
+                "    elif isinstance(scope, ast.Lambda):",
+                "        bind_arguments(scope.args)\n"
+                "    elif isinstance(scope, ast.Lambda):",
+            ),
+        ),
+        (T_GUARD_SAFE_REBINDING,),
+    ),
+    Mutation(
+        "M35 守卫类体作用域不跳过（方法/嵌套类假阴与假阳）",
+        (
+            (
+                GUARD,
+                "            if isinstance(current, ast.ClassDef) and chain:",
+                "            if isinstance(current, ast.ClassDef) and False:",
+            ),
+        ),
+        (T_GUARD_CLASS_SCOPE,),
+    ),
+    Mutation(
+        "M36 exception_text 单一返回丢 Cf 清洗（直连日志可被方向覆写伪造）",
+        (
+            (
+                DIAGNOSTICS,
+                "        return scrub_spoofing_chars(text)",
+                "        return text",
+            ),
+        ),
+        (T_DIAG_BIDI_LOC, T_DIAG_PROSE, T_DIAG_LOG_SINK),
+    ),
+    Mutation(
+        "M37 pydantic_error_text 默认段漏斗失活（直连调用方回显凭据）",
+        (
+            (
+                DIAGNOSTICS,
+                "    sanitize_segment: Callable[[str], str] | None = sanitize_segment_for_diagnostics,",
+                "    sanitize_segment: Callable[[str], str] | None = None,",
+            ),
+        ),
+        (T_REPL_LOC, T_DIAG_LOC, T_DIAG_DEFAULT, T_PLUGIN_POOL),
+    ),
+    Mutation(
+        "M38 helper 自证只看存在性（混合/附加表达式假阴）",
+        (
+            (
+                GUARD,
+                "    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names, safe_names)",
+                "    return any(isinstance(sub, ast.Call) and _call_name(sub) in "
+                '{"escape", "display_text", "display_exception", "display_repr", "display_width"} '
+                "for sub in ast.walk(node.value))",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
+    ),
+    Mutation(
+        "M39 helper 名称后续重绑定仍按已自证放行",
+        (
+            (
+                GUARD,
+                "        if binding is not None and binding.position == definition:",
+                "        if binding is not None:",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
+    ),
+    Mutation(
+        "M40 守卫 f-string 自证忽略 !r / !s 转换（escape(x)!r 假阴）",
+        (
+            (
+                GUARD,
+                "        return all(_is_safe_fragment(v, safe_names) for v in node.values)",
+                "        return all("
+                "_is_safe_expr(v.value, safe_names) if isinstance(v, ast.FormattedValue) else True "
+                "for v in node.values)",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
+    ),
+    Mutation(
+        "M41 display_width 数值出口不按绑定判定（局部遮蔽假阴）",
+        (
+            (
+                GUARD,
+                "        if name == \"display_width\":\n            return name in safe_names",
+                "        if name == \"display_width\":\n            return True",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
     ),
 )
 
