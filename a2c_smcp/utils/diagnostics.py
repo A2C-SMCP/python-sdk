@@ -27,7 +27,13 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from a2c_smcp.utils.git_url import escape_unsafe_chars, redact_git_urls_in_text, sanitize_text_for_diagnostics
+from a2c_smcp.utils.display_chars import scrub_spoofing_chars
+from a2c_smcp.utils.git_url import (
+    escape_unsafe_chars,
+    redact_git_urls_in_text,
+    sanitize_segment_for_diagnostics,
+    sanitize_text_for_diagnostics,
+)
 from a2c_smcp.utils.logger import truncate
 
 # 连接参数中**值**一律打码的字段（键名保留，便于排障定位）。
@@ -67,11 +73,22 @@ def pydantic_error_text(
     return f"{len(errors)} validation error(s) in [{fields}]"
 
 
+def _sanitize_loc_segment(segment: str) -> str:
+    """pydantic ``loc`` 段的展示漏斗：段级凭据脱敏 + 方向覆写 / 零宽清洗（#322）。
+
+    ``sanitize_segment_for_diagnostics`` 只转义 Cc/Cs；直连日志/结构化错误的消费方没有
+    ``display_exception`` 的后续 Cf 清洗，故在此补上（展示路径重复清洗是幂等的）。
+    """
+    return scrub_spoofing_chars(sanitize_segment_for_diagnostics(segment))
+
+
 def exception_text(exc: BaseException) -> str:
     """
     任意异常的安全诊断文本（日志 / 结构化错误共用出口）/ Safe diagnostic text for any exception.
 
-    - ``ValidationError`` → :func:`pydantic_error_text`（不触 ``input_value``）；
+    - ``ValidationError`` → :func:`pydantic_error_text`（不触 ``input_value``；``loc`` 段走段漏斗
+      :func:`~a2c_smcp.utils.git_url.sanitize_segment_for_diagnostics` + Cf 清洗，手编 env 键里的
+      **字面** userinfo 凭据不逐字回显；percent-encoded / NFKC 全角形态随 #313，#322）；
     - ``SkillSourceError`` → 其消息已在构造期脱敏，按原样取（**不得**二次散文脱敏，会把紧凑 JSON 标点吞成
       乱码——见 :func:`~a2c_smcp.computer.skills.sources.safe_exception_text`）；
     - 其余 → ``redact_git_urls_in_text`` + ``sanitize_text_for_diagnostics``。
@@ -80,7 +97,9 @@ def exception_text(exc: BaseException) -> str:
     """
     try:
         if isinstance(exc, ValidationError):
-            return pydantic_error_text(exc)
+            # loc 段是不可信手编 key（如 env 键写成 `https://alice:pw@host`）：逐段过单值漏斗，
+            # 凭据形态整段遮蔽、host/普通字段名保留（#322 D）。
+            return pydantic_error_text(exc, sanitize_segment=_sanitize_loc_segment)
         # 延迟导入：``computer.skills.sources`` 依赖本模块的同级 utils，模块级导入会引入 utils→computer 的
         # 层次倒挂（且 sources 的 ``safe_exception_text`` 需要 ``SkillSourceError`` 的构造期脱敏语义）。
         from a2c_smcp.computer.skills.sources import SkillSourceError, safe_exception_text

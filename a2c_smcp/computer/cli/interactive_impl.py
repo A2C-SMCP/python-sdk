@@ -40,6 +40,7 @@ from a2c_smcp.computer.cli.resolve import (
 from a2c_smcp.computer.cli.utils import (
     console,
     display_exception,
+    display_repr,
     display_text,
     display_width,
     parse_kv_pairs,
@@ -639,7 +640,7 @@ async def interactive_loop(
                                     try:
                                         console.print_json(data=val)
                                     except Exception:
-                                        console.print(escape(repr(val)))
+                                        console.print(display_repr(val))
                         elif vsub == "set":
                             if len(parts) < 4:
                                 console.print("[yellow]用法: inputs value set <id> [<json|text>][/yellow]")
@@ -671,7 +672,7 @@ async def interactive_loop(
                                         console.print("[dim]用法: inputs value set <id> <json|text>[/dim]")
                                         continue
                                     data = input_def.default
-                                    console.print(f"[dim]使用 default 值 / Using default value: {escape(repr(data))}[/dim]")
+                                    console.print(f"[dim]使用 default 值 / Using default value: {display_repr(data)}[/dim]")
                                 else:
                                     payload = raw.split(" ", 4)[4]
                                     try:
@@ -868,7 +869,7 @@ async def interactive_loop(
                             # 尝试通用序列化
                             console.print_json(data=json.loads(json.dumps(result, default=lambda o: getattr(o, "__dict__", str(o)))))
                     except Exception:
-                        console.print(escape(repr(result)))
+                        console.print(display_repr(result))
                 except Exception as e:
                     console.print(f"[red]❌ 工具调用失败 / Tool call failed: {display_exception(e)}[/red]")
 

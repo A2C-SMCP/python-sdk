@@ -553,3 +553,80 @@ class TestControl:
         buf = io.StringIO()
         Console(file=buf, force_terminal=False, width=300).print(f"[red]{display_text(HOSTILE)}[/red]")
         assert "[/]evil" in buf.getvalue()
+
+
+# ── 宽度精确化（#322 B）与 display_repr（#322 C）─────────────────────────────────
+class TestDisplayWidthPrecision:
+    """宽度按 Rich 实际渲染结果计算：宽字符/组合字符/反斜杠转义都不能再是 len() 近似。"""
+
+    @staticmethod
+    def _rendered_width(value: Any) -> int:
+        from rich.cells import cell_len
+
+        buf = io.StringIO()
+        Console(file=buf, force_terminal=False, width=400).print(display_text(value))
+        return cell_len(buf.getvalue().rstrip("\n"))
+
+    def test_counts_wide_and_combining_cells(self) -> None:
+        from a2c_smcp.computer.utils.display import display_width
+
+        assert display_width("中") == 2
+        assert display_width("服务器") == 6
+        assert display_width("ａｂ") == 4  # 全角字母
+        assert display_width("é") == 1  # 组合重音
+        assert display_width("😀") == 2
+
+    def test_matches_rendered_width_for_backslash_and_markup(self) -> None:
+        from a2c_smcp.computer.utils.display import display_width
+
+        for value in ["a\\", "\\[", "a\\[x]", "a[/]b", "a[b", "a\x1bb"]:
+            assert display_width(value) == self._rendered_width(value), value
+        # 旧 len() 实现的两个实证错误值：尾随反斜杠少 1、`\[` 多 1。
+        assert display_width("a\\") == 3
+        assert display_width("\\[") == 1
+
+    def test_tab_is_documented_limitation(self) -> None:
+        """tab 是位置相关的，宽度无法静态确定；当前按 rich.cells 记 0（docstring 已声明仅供单行对齐）。"""
+        from a2c_smcp.computer.utils.display import display_width
+
+        assert display_width("a\tb") == 2
+
+    def test_hostile_values_never_raise(self) -> None:
+        """宽度计算不得成为新的抛点（候选列对齐在 REPL 热路径）。"""
+        from a2c_smcp.computer.utils.display import display_width
+
+        for value in ["", "[", "[/]", "]", "[]", "\x1b", "\x00", "‮", "\ud800", "[red]x"]:
+            assert display_width(value) >= 0
+
+
+class TestDisplayRepr:
+    """`display_repr` 是 repr 的单一安全出口（#322 C）：repr 必须发生在 escape 之前。"""
+
+    def test_matches_escape_repr_for_ordinary_values(self) -> None:
+        from rich.markup import escape as rich_escape
+
+        from a2c_smcp.computer.utils.display import display_repr
+
+        for value in ["abc", "a[b]c", "a[/]b", 123, None, ("x", 1)]:
+            assert display_repr(value) == rich_escape(repr(value)), value
+
+    def test_repr_happens_before_escape(self) -> None:
+        """旧缺陷 `escape(x)!r` 会先转义再 repr、方括号重新裸露；display_repr 的输出必须可直接经 Rich 渲染。"""
+        from rich.markup import escape as rich_escape
+
+        from a2c_smcp.computer.utils.display import display_repr
+
+        assert display_repr("a[/]b") == rich_escape(repr("a[/]b"))
+        Console(file=io.StringIO(), force_terminal=False).print(display_repr("a[/]b"))  # 不得抛
+
+    def test_custom_repr_controls_are_scrubbed(self) -> None:
+        from a2c_smcp.computer.utils.display import display_repr
+
+        class _Evil:
+            def __repr__(self) -> str:
+                return "x‮y\x1b[/]"
+
+        out = display_repr(_Evil())
+        assert "‮" not in out
+        assert "\\x1b" in out
+        Console(file=io.StringIO(), force_terminal=False).print(out)  # 不得抛

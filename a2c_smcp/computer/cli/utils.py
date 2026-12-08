@@ -28,6 +28,7 @@ from a2c_smcp.computer.utils import console as console_util
 # 展示安全出口的**单一实现**在 computer/utils/display.py（cli 与 inputs/cli_io 共用）；
 # 此处以「as 同名」显式 re-export，供各 CLI 命令模块 `from ...cli.utils import display_text` 使用。
 from a2c_smcp.computer.utils.display import display_exception as display_exception
+from a2c_smcp.computer.utils.display import display_repr as display_repr
 from a2c_smcp.computer.utils.display import display_text as display_text
 from a2c_smcp.computer.utils.display import display_width as display_width
 from a2c_smcp.smcp import SMCPTool

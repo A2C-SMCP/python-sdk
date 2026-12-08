@@ -37,7 +37,7 @@ from a2c_smcp.computer.cli.commands import (
     resolved_settings_with_errors,
     settings_axes_of,
 )
-from a2c_smcp.computer.cli.utils import console, console_err
+from a2c_smcp.computer.cli.utils import console, console_err, display_repr
 from a2c_smcp.computer.settings.raw import (
     SettingsFileCorruptError,
     read_raw_object,
@@ -287,7 +287,7 @@ def settings_set(
         )
         # `key` 是 CLI 原样输入，`!r` 不防 markup（#310）；`reason` 是本函数内的固定字面量。
         console_err.print(
-            f"[yellow]! {escape(repr(key))} was NOT written to the project settings: {reason}[/yellow]"  # markup-safe: reason 固定字面量
+            f"[yellow]! {display_repr(key)} was NOT written to the project settings: {reason}[/yellow]"  # markup-safe: reason 固定字面量
         )
         if json_output:
             console.print_json(data={"scope": scope, "key": key, "ignored": True, "reason": reason})

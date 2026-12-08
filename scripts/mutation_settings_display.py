@@ -77,9 +77,9 @@ MUTATIONS: tuple[Mutation, ...] = (
         "M2 去 escape（_emit_errors 直接把整行当 markup 解析）",
         (
             (
-                SETTINGS_CLI,
-                'console_err.print(f"[yellow]{escape(line)}[/yellow]")',
-                'console_err.print(f"[yellow]{line}[/yellow]")',
+                CLI_INIT,
+                'stream.print(f"[yellow]{escape(line)}[/yellow]")',
+                'stream.print(f"[yellow]{line}[/yellow]")',
             ),
         ),
         (T_SETTINGS + "::test_settings_commands_escape_markup_in_error_lines",),
@@ -103,7 +103,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 PLUGIN_CLI,
-                "    return escape(repr(name))",
+                "    return display_repr(name)",
                 "    return repr(name)",
             ),
         ),
@@ -133,7 +133,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 PLUGIN_CLI,
-                "✗ failed to mount MCP server {_server_name_for_display(name)}: {escape(exception_text(exc))}[/red]",
+                "✗ failed to mount MCP server {_server_name_for_display(name)}: {display_exception(exc)}[/red]",
                 "✗ failed to mount MCP server {_server_name_for_display(name)}: {exception_text(exc)}[/red]",
             ),
         ),
@@ -155,8 +155,8 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 INTERACTIVE,
-                'console.print(f"[{style}]{escape(message)}: {escape(exception_text(exc))}[/{style}]")',
-                'console.print(f"[{style}]{message}: {exception_text(exc)}[/{style}]")',
+                'console.print(f"[{style}]{escape(message)}: {display_exception(exc)}[/{style}]")',
+                'console.print(f"[{style}]{message}: {exc}[/{style}]")',
             ),
         ),
         (T_INTERACTIVE + "::test_print_degraded_escapes_markup",),
@@ -177,7 +177,9 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 PLUGIN_CLI,
-                '                f"{escape(exception_text(exc))}[/red]",',
+                'disabled MCP server {_server_name_for_display(name)}: "\n'
+                '                f"{display_exception(exc)}[/red]",',
+                'disabled MCP server {_server_name_for_display(name)}: "\n'
                 '                f"{exception_text(exc)}[/red]",',
             ),
         ),
@@ -188,7 +190,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 PLUGIN_CLI,
-                'f"[green]✓ restored bundled MCP server {escape(repr(cfg.name))} "',
+                'f"[green]✓ restored bundled MCP server {display_repr(cfg.name)} "',
                 'f"[green]✓ restored bundled MCP server {cfg.name!r} "',
             ),
         ),
@@ -221,7 +223,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 PLUGIN_CLI,
-                "✗ failed to mount MCP server {_server_name_for_display(name)}: {escape(exception_text(exc))}[/red]",
+                "✗ failed to mount MCP server {_server_name_for_display(name)}: {display_exception(exc)}[/red]",
                 "✗ failed to mount MCP server {_server_name_for_display(name)}: {escape(str(exc))}[/red]",
             ),
         ),

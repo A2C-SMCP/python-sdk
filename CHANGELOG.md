@@ -1113,6 +1113,18 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   账本键、多 scope 前缀、方向覆写、输入选择器与候选列对齐，并配正负对照；
   `scripts/mutation_cli_markup.py` 变异矩阵 **24/24 KILLED**。
 
+### Fixed（#322 CLI 展示面 hardening 残余）
+
+- **展示面加固收口（#322，#310 复审残余）**：AST 守卫补 `console.rule` / `status` / `input` 三类 markup
+  通道，并按**词法作用域最后一次绑定**判定安全出口（同名 `html.escape` 重绑定不再假绿）；
+  `display_width()` 改按 Rich 实际渲染宽度（`cell_len(Text.from_markup(display_text(value)).plain)`，
+  CJK / 全角 / 组合字符 / 反斜杠转义准确；制表符与多行限制文档化）；新增 `display_repr()` 统一 16 处手写
+  `escape(repr(...))`（repr 先于 markup 转义，#310 的 `escape(x)!r` 顺序缺陷类由此免疫）；
+  `exception_text()` 的 pydantic `ValidationError.loc` 段过段级凭据漏斗并清 Cf 族——`server add` 的手编
+  env 键写成**字面** `https://alice:pw@host` 时 REPL 失败行/日志只显示 `https://host/`（percent-encoded /
+  NFKC 全角形态随 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)）；`display.py` 与
+  `settings.schema` 的不可见字符判据共享 `utils/display_chars.py` 单一码位表（行为不变，对拍锁定）。
+
 ### Fixed（#316 Agent 自动重连使用过期认证凭据）
 
 - **Agent 自动重连凭据刷新（#316，镜像 rust 另案）**：`SMCPAgentClient` / `AsyncSMCPAgentClient` 的

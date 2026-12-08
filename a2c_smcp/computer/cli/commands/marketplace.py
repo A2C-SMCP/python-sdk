@@ -37,7 +37,7 @@ from a2c_smcp.computer.cli.commands import (
     settings_axes_of,
 )
 from a2c_smcp.computer.cli.progress import clone_spinner, refresh_summary_table
-from a2c_smcp.computer.cli.utils import console, console_err, display_exception, display_text
+from a2c_smcp.computer.cli.utils import console, console_err, display_exception, display_repr, display_text
 from a2c_smcp.computer.settings.installer import PluginInstallError, uninstall_plugin
 from a2c_smcp.computer.settings.marketplace_migration import (
     ACTION_RENAME,
@@ -564,7 +564,7 @@ async def marketplace_add(
         _record_trust(final_name, env)
     except (SettingsFileCorruptError, OSError) as e:
         console_err.print(
-            f"[yellow]! added {escape(repr(final_name))} but failed to persist its trust entry: {display_exception(e)}[/yellow]"
+            f"[yellow]! added {display_repr(final_name)} but failed to persist its trust entry: {display_exception(e)}[/yellow]"
         )
 
     try:
@@ -936,7 +936,7 @@ async def marketplace_remove(
             except PluginInstallError as e:
                 failed.append(pid)
                 console_err.print(
-                    f"[yellow]! failed to uninstall {escape(repr(pid))}: {display_exception(e)}[/yellow]"
+                    f"[yellow]! failed to uninstall {display_repr(pid)}: {display_exception(e)}[/yellow]"
                 )
 
     pruned = prune_marketplaces([name], registry, home, env=env)
@@ -952,7 +952,7 @@ async def marketplace_remove(
         _revoke_trust(name, env)
     except SettingsFileCorruptError as e:
         console_err.print(
-            f"[yellow]! removed {escape(repr(name))} but failed to revoke its trust entry: {display_exception(e)}[/yellow]"
+            f"[yellow]! removed {display_repr(name)} but failed to revoke its trust entry: {display_exception(e)}[/yellow]"
         )
     if failed:
         # 部分失败必须可感（退出码 1）：脚本无法从 stderr 的 WARN 判断成败。

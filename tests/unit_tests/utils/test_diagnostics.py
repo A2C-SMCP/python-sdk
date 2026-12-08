@@ -16,13 +16,20 @@ from mcp.client.session_group import StreamableHttpParameters
 from pydantic import TypeAdapter, ValidationError
 
 from a2c_smcp.computer.mcp_clients.model import MCPServerConfig
-from a2c_smcp.utils.diagnostics import loggable_params, pydantic_error_text
+from a2c_smcp.utils.diagnostics import exception_text, loggable_params, pydantic_error_text
 
 
 def _validation_error(payload: dict[str, Any]) -> ValidationError:
     with pytest.raises(ValidationError) as ei:
         TypeAdapter(MCPServerConfig).validate_python(payload)
     return ei.value
+
+
+def _loc_validation_error(env_key: str) -> ValidationError:
+    """构造 loc 携带手编 env 键的 ValidationError（值类型非法 ⇒ pydantic 把 key 放进 loc）。"""
+    return _validation_error(
+        {"name": "x", "type": "stdio", "server_parameters": {"command": "node", "env": {env_key: 123}}}
+    )
 
 
 def test_pydantic_error_text_omits_input_value() -> None:
@@ -34,6 +41,31 @@ def test_pydantic_error_text_omits_input_value() -> None:
     assert "SECRET_TOKEN_abc" not in text
     assert "validation error(s) in [" in text
     assert "type:literal_error" in text
+
+
+def test_exception_text_redacts_userinfo_in_validation_loc() -> None:
+    """ValidationError 的 loc 段可能来自手编 env 键；userinfo 凭据不得逐字回显（#322 D）。"""
+    err = _loc_validation_error("https://alice:SUPER_SECRET_PW@host")
+
+    assert "SUPER_SECRET_PW" in str(err), "前提：裸 ValidationError 确实回显 loc 里的凭据"
+    text = exception_text(err)
+
+    assert "SUPER_SECRET_PW" not in text and "alice" not in text
+    assert "https://host/" in text, "host 保留（用户拍板：loc 脱敏保留 host）"
+    assert "env" in text and "string_type" in text, "仍能定位出错字段与类型"
+
+
+def test_exception_text_keeps_ordinary_loc_segments() -> None:
+    """负对照：普通字段名与邮箱形态的路径名逐字保留，不能因漏斗误伤。"""
+    assert "env.API_TOKEN:string_type" in exception_text(_loc_validation_error("API_TOKEN"))
+    assert "env.alice@corp:string_type" in exception_text(_loc_validation_error("alice@corp"))
+
+
+def test_exception_text_scrubs_bidi_in_validation_loc() -> None:
+    """loc 段直连日志/结构化错误：Cf 族不能直通（否则日志行可被倒序伪造）。"""
+    text = exception_text(_loc_validation_error("safe\u202eevil"))
+    assert "\u202e" not in text
+    assert "safe evil" in text
 
 
 def test_loggable_params_redacts_env_headers_command_and_args() -> None:
