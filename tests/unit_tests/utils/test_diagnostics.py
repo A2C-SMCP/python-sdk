@@ -88,6 +88,9 @@ def test_exception_text_bidi_scrubbed_at_real_log_sink() -> None:
         logger.error("boom: %s", exception_text(ValueError("safe\u202eevil")))
     finally:
         logger.removeHandler(handler)
+    # 正对照：确保 logger 真的发射了（否则「无 RLO」可能只是没输出）
+    assert "boom" in buf.getvalue()
+    assert "safe evil" in buf.getvalue()
     assert "\u202e" not in buf.getvalue()
 
 

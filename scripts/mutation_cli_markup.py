@@ -497,8 +497,10 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 GUARD,
-                "    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names)",
-                "    return any(isinstance(sub, ast.Call) and _call_name(sub) in VERIFIED_HELPER_CALLS for sub in ast.walk(node.value))",
+                "    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names, safe_names)",
+                "    return any(isinstance(sub, ast.Call) and _call_name(sub) in "
+                '{"escape", "display_text", "display_exception", "display_repr", "display_width"} '
+                "for sub in ast.walk(node.value))",
             ),
         ),
         (T_GUARD_BAD_SHAPES,),
@@ -510,6 +512,30 @@ MUTATIONS: tuple[Mutation, ...] = (
                 GUARD,
                 "        if binding is not None and binding.position == definition:",
                 "        if binding is not None:",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
+    ),
+    Mutation(
+        "M40 守卫 f-string 自证忽略 !r / !s 转换（escape(x)!r 假阴）",
+        (
+            (
+                GUARD,
+                "        return all(_is_safe_fragment(v, safe_names) for v in node.values)",
+                "        return all("
+                "_is_safe_expr(v.value, safe_names) if isinstance(v, ast.FormattedValue) else True "
+                "for v in node.values)",
+            ),
+        ),
+        (T_GUARD_BAD_SHAPES,),
+    ),
+    Mutation(
+        "M41 display_width 数值出口不按绑定判定（局部遮蔽假阴）",
+        (
+            (
+                GUARD,
+                "        if name == \"display_width\":\n            return name in safe_names",
+                "        if name == \"display_width\":\n            return True",
             ),
         ),
         (T_GUARD_BAD_SHAPES,),

@@ -60,18 +60,18 @@ SCAN_ROOTS = (CLI_ROOT, REPO_ROOT / "a2c_smcp" / "computer" / "inputs" / "cli_io
 #: 仅凭调用名放行会让 ``html.escape`` / 任意 ``x.escape`` 被误判成 rich 转义。
 SAFE_IMPORT_SOURCES: dict[str, frozenset[str]] = {
     "rich.markup": frozenset({"escape"}),
-    "a2c_smcp.computer.utils.display": frozenset({"display_text", "display_exception", "display_repr"}),
-    "a2c_smcp.computer.cli.utils": frozenset({"display_text", "display_exception", "display_repr"}),
+    "a2c_smcp.computer.utils.display": frozenset(
+        {"display_text", "display_exception", "display_repr", "display_width"}
+    ),
+    "a2c_smcp.computer.cli.utils": frozenset(
+        {"display_text", "display_exception", "display_repr", "display_width"}
+    ),
 }
 
-#: 本仓内自证的「返回已转义文本」helper。放行条件：函数定义在**同文件**、且函数体里出现
-#: 安全出口调用（见 :func:`_verified_local_helpers`）——只按名字信任会让同名改写绕过守卫。
+#: 本仓内自证的「返回已转义文本」helper。放行条件：函数定义在**同文件**、**每条 return 表达式整体
+#: 安全**（见 :func:`_verified_local_helpers`）、且调用点最后一次绑定仍是该 def——只按名字信任会让同名
+#: 改写 / 后续重绑定绕过守卫。
 SAFE_LOCAL_HELPERS = frozenset({"_server_name_for_display", "_padding"})
-
-#: 自证 helper 的**函数体**里必须出现下列调用之一（``display_width`` 只产出 int，视同安全）。
-VERIFIED_HELPER_CALLS = frozenset(
-    {"escape", "display_text", "display_exception", "display_repr", "display_width"}
-)
 
 
 class _ReturnCollector(ast.NodeVisitor):
@@ -113,24 +113,32 @@ def _numeric_parameter_names(node: ast.FunctionDef) -> frozenset[str]:
     return frozenset(names)
 
 
-def _is_numeric_expr(node: ast.expr, numeric_names: frozenset[str]) -> bool:
-    """表达式是否只能产出数字（常量 / 数值形参 / 数值调用 / 数值运算）。"""
+def _is_numeric_expr(node: ast.expr, numeric_names: frozenset[str], safe_names: frozenset[str]) -> bool:
+    """表达式是否只能产出数字（常量 / 数值形参 / 数值调用 / 数值运算）。
+
+    ``display_width`` 视同数值出口，但必须**按绑定判定**：局部 `display_width = lambda x: x` 不得放行
+    （#322 终审 🟡2）。
+    """
     if isinstance(node, ast.Constant):
         return isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
     if isinstance(node, ast.Name):
         return node.id in numeric_names
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        return _is_numeric_expr(node.operand, numeric_names)
+        return _is_numeric_expr(node.operand, numeric_names, safe_names)
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
-        return _is_numeric_expr(node.left, numeric_names) and _is_numeric_expr(node.right, numeric_names)
+        return _is_numeric_expr(node.left, numeric_names, safe_names) and _is_numeric_expr(
+            node.right, numeric_names, safe_names
+        )
     if isinstance(node, ast.IfExp):
-        return _is_numeric_expr(node.body, numeric_names) and _is_numeric_expr(node.orelse, numeric_names)
+        return _is_numeric_expr(node.body, numeric_names, safe_names) and _is_numeric_expr(
+            node.orelse, numeric_names, safe_names
+        )
     if isinstance(node, ast.Call):
         name = _call_name(node)
         if name == "display_width":
-            return True
+            return name in safe_names
         if name in _SAFE_NUMERIC_CALLS:
-            return all(_is_numeric_expr(argument, numeric_names) for argument in node.args)
+            return all(_is_numeric_expr(argument, numeric_names, safe_names) for argument in node.args)
     return False
 
 
@@ -139,12 +147,12 @@ def _is_whitespace_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip() == ""
 
 
-def _is_safe_padding_expr(node: ast.expr, numeric_names: frozenset[str]) -> bool:
+def _is_safe_padding_expr(node: ast.expr, numeric_names: frozenset[str], safe_names: frozenset[str]) -> bool:
     """``<空白字面量> * <数值表达式>``：`_padding` 的显式安全模型（其余 BinOp 一律不放行）。"""
     if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
         return False
-    return (_is_whitespace_constant(node.left) and _is_numeric_expr(node.right, numeric_names)) or (
-        _is_whitespace_constant(node.right) and _is_numeric_expr(node.left, numeric_names)
+    return (_is_whitespace_constant(node.left) and _is_numeric_expr(node.right, numeric_names, safe_names)) or (
+        _is_whitespace_constant(node.right) and _is_numeric_expr(node.left, numeric_names, safe_names)
     )
 
 
@@ -162,8 +170,8 @@ def _return_is_verified(
     """
     if node.value is None:
         return False
-    safe_names = _safe_names_at(node, scopes, parents) | frozenset({"display_width"})
-    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names)
+    safe_names = _safe_names_at(node, scopes, parents)
+    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names, safe_names)
 
 
 def _verified_local_helpers(
@@ -243,9 +251,9 @@ def _is_safe_expr(node: ast.expr, safe_names: frozenset[str]) -> bool:
         # 限定形式只认 ``rich.markup.escape(...)``——`html.escape` / `obj.escape` 不算。
         return ast.unparse(func) in {"rich.markup.escape"}
     if isinstance(node, ast.JoinedStr):
-        return all(
-            _is_safe_expr(v.value, safe_names) if isinstance(v, ast.FormattedValue) else True for v in node.values
-        )
+        # 复用 `_is_safe_fragment`：`!r` / `!s` 转换会让先 escape 的文本重新裸露（#310 真缺陷形态，
+        # #322 终审 🟡1）；只看 v.value 会把 `f"{escape(x)!r}"` 判成安全。
+        return all(_is_safe_fragment(v, safe_names) for v in node.values)
     return False
 
 
@@ -878,6 +886,14 @@ class TestGuardDetectsKnownBadShapes:
             ('def _server_name_for_display(n):\n    return display_repr(n)\n'
              '_server_name_for_display = lambda n: n\n'
              'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            # f-string 的 !r 转换：escape 之后再 repr，方括号重新裸露（#310 真缺陷形态，#322 终审 🟡1）
+            ('def _server_name_for_display(n):\n    return f"{display_repr(n)!r}"\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            ('def _server_name_for_display(n):\n    return f"{escape(n)!r}"\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            # display_width 被局部遮蔽：padding 数值模型必须按绑定判定（#322 终审 🟡2）
+            ('def _padding(value, width):\n    display_width = lambda x: x\n    return " " * display_width(value)\n'
+             'console.print(f"[x]{_padding(name, 5)}[/x]")', "_padding(name, 5)"),
         ],
     )
     def test_known_bad_shape_is_flagged(self, tmp_path: Path, snippet: str, expected_fragment: str) -> None:
@@ -1039,6 +1055,54 @@ class TestGuardClassScope:
         (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
         violations = find_violations(tmp_path)
         assert not violations, f"嵌套类体误伤了模块级 rich.escape（假阳）：{[str(v) for v in violations]}"
+
+    def test_nested_class_body_does_not_see_outer_class_binding(self, tmp_path: Path) -> None:
+        """外层类体 safe import 掩护嵌套类体里的模块 unsafe escape（假阴）。"""
+        snippet = (
+            "from html import escape\n"
+            "class A:\n"
+            "    from rich.markup import escape\n"
+            "    class B:\n"
+            '        console.print(f"{escape(name)}")\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert violations, "外层类体 safe import 掩护了嵌套类体的 html.escape（假阴）"
+
+    def test_nested_class_body_keeps_module_binding_despite_outer_shadow(self, tmp_path: Path) -> None:
+        """外层类体 ``escape = str`` 不得污染嵌套类体（模块级 rich.escape，假阳）。"""
+        snippet = (
+            "class A:\n"
+            "    escape = str\n"
+            "    class B:\n"
+            '        console.print(f"{escape(name)}")\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert not violations, f"外层类体绑定误伤了嵌套类体（假阳）：{[str(v) for v in violations]}"
+
+    def test_comprehension_in_class_body_does_not_see_class_binding(self, tmp_path: Path) -> None:
+        """类体 safe import 掩护推导式里的模块 unsafe escape（Python 推导式看不到类体名，假阴）。"""
+        snippet = (
+            "from html import escape\n"
+            "class A:\n"
+            "    from rich.markup import escape\n"
+            '    [console.print(f"{escape(name)}") for _ in range(1)]\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert violations, "类体 safe import 掩护了推导式里的 html.escape（假阴）"
+
+    def test_comprehension_in_class_body_keeps_module_binding_despite_shadow(self, tmp_path: Path) -> None:
+        """类体 ``escape = str`` 不得污染推导式（模块级 rich.escape，假阳）。"""
+        snippet = (
+            "class A:\n"
+            "    escape = str\n"
+            '    [console.print(f"{escape(name)}") for _ in range(1)]\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert not violations, f"类体绑定误伤了推导式（假阳）：{[str(v) for v in violations]}"
 
 
 class TestNoHandWrittenEscapeRepr:
