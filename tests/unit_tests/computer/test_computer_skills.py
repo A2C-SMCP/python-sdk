@@ -14,10 +14,10 @@ Unit tests for the Computer SKILL subsystem wiring.
 覆盖 / Coverage:
 - 持有 SkillRegistry + 真 SkillBlobResolver 接线（占位已替换）
 - 委托 get_skills / get_skill_ref / read_skill_resource（§9.2 包根仅取自 ref.path）
-- _acollect_skill_refs（manager 未就绪 → 空集；有 skill:// → URI 集）
 - _restage_mcp_skills 的**旧式 duck-typed manager 回退**：全量重物化 + 孤儿对账（消失→孤儿、回归→恢复）。
   detailed manager 的「成功列表缺席→移除（unregister）」语义见 test_skill_lifecycle_discovery.py（#317）。
-- _on_manager_change skill:// 分支：集合变化→emit_update_skills；未变→跳过；ResourceUpdated(skill://)→emit
+- _on_manager_change skill:// 分支：#323 起**无条件**全量重刷；wire emit 只由刷新结果真实变化决定
+  （集合未变的 list_changed 不得发 update_skills）；ResourceUpdated(skill://) 仍无条件重物化 + emit。
 - window:// 与 skill:// 并行（互不影响既有窗口行为）
 """
 
@@ -156,23 +156,6 @@ def test_read_skill_resource_traversal_raises(tmp_path: Path) -> None:
 
 
 # ===========================================================================
-# _acollect_skill_refs
-# ===========================================================================
-@pytest.mark.asyncio
-async def test_acollect_skill_refs_empty_when_no_manager(tmp_path: Path) -> None:
-    comp = _computer(tmp_path)
-    assert await comp._acollect_skill_refs() == set()
-
-
-@pytest.mark.asyncio
-async def test_acollect_skill_refs_returns_uri_set(tmp_path: Path) -> None:
-    comp = _computer(tmp_path)
-    res = _mounted_skill_resource("skill://srv/demo", tmp_path / "src")
-    comp.mcp_manager = _FakeManager([("srv", res)])  # type: ignore[assignment]
-    assert await comp._acollect_skill_refs() == {"skill://srv/demo"}
-
-
-# ===========================================================================
 # _restage_mcp_skills + 孤儿对账
 # ===========================================================================
 @pytest.mark.asyncio
@@ -223,79 +206,71 @@ async def test_reconcile_does_not_touch_non_mcp_sources(tmp_path: Path) -> None:
 # ===========================================================================
 @pytest.mark.asyncio
 async def test_resource_list_changed_skill_set_changed_emits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实 restage：list_changed 触发的**真实注册变化**必须 emit（不 fake 门控出口）。"""
     from mcp.types import ResourceListChangedNotification
 
-    comp = _with_manager(_computer(tmp_path))
+    comp = _computer(tmp_path)
+    comp._skill_home = tmp_path / "home"
+    comp._skill_home.mkdir()
+    res = _mounted_skill_resource("skill://srv/demo", tmp_path / "src")
+    comp.mcp_manager = _FakeManager([("srv", res)])  # type: ignore[assignment]
     client = _DummyClient()
     comp.socketio_client = client  # type: ignore[assignment]
-
-    restaged: dict[str, int] = {"n": 0}
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
-
-    async def fake_restage(server_name: str | None = None) -> list[str]:
-        restaged["n"] += 1
-        comp.skill_registry.register(
-            {"name": "mcp:srv:demo", "source": "mcp:srv", "uri": "skill://srv/demo", "path": str(pkg), "description": "d"}
-        )
-        return ["mcp:srv:demo"]
-
-    async def fake_collect_skills() -> set[str]:
-        return {"skill://srv/demo"}
 
     async def fake_collect_windows() -> set[str]:
         return set()
 
-    monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect_skills)
     monkeypatch.setattr(comp, "_acollect_window_uris", fake_collect_windows)
-    comp._skills_cache = set()  # 原为空 → 变化
 
     await comp._on_manager_change(SimpleNamespace(root=ResourceListChangedNotification()))  # type: ignore[arg-type]
     await _settle_resource_refresh(comp)  # #210：刷新在后台任务里，须结算后再断言
-    assert restaged["n"] == 1
-    # #317：缓存由后台轮次从 Registry 实时活跃投影提交（不再是处理器内同步更新）
-    assert comp._skills_cache == {"skill://srv/demo"}
+    assert comp.get_skill_ref("mcp:srv:demo") is not None, "list_changed 必须真实重物化并注册"
     await comp._skill_debouncer.aflush()  # 结算去抖窗口 → emit（#67：emit 经去抖器，不再裸调）
-    assert client.update_skills_called == 1
+    assert client.update_skills_called == 1, "真实变化必须发 server:update_skills"
 
 
 @pytest.mark.asyncio
-async def test_resource_list_changed_skill_set_unchanged_skips(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resource_list_changed_skill_set_unchanged_still_restages_without_emit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#323：集合未变仍须无条件重刷（旧集合比较会短路）；但无真实变化不得发 server:update_skills。"""
     from mcp.types import ResourceListChangedNotification
 
-    comp = _with_manager(_computer(tmp_path))
+    comp = _computer(tmp_path)
+    comp._skill_home = tmp_path / "home"
+    comp._skill_home.mkdir()
+    res = _mounted_skill_resource("skill://srv/demo", tmp_path / "src")
+    comp.mcp_manager = _FakeManager([("srv", res)])  # type: ignore[assignment]
     client = _DummyClient()
     comp.socketio_client = client  # type: ignore[assignment]
-
-    restaged: dict[str, int] = {"n": 0}
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
-    # #317：比较基准是 Registry 实时活跃投影 → 先登记同名 mcp ref，使集合相等成立
-    comp.skill_registry.register(
-        {"name": "mcp:srv:demo", "source": "mcp:srv", "uri": "skill://srv/demo", "path": str(pkg), "description": "d"}
-    )
-
-    async def fake_restage(server_name: str | None = None) -> list[str]:
-        restaged["n"] += 1
-        return []
-
-    async def fake_collect_skills() -> set[str]:
-        return {"skill://srv/demo"}
 
     async def fake_collect_windows() -> set[str]:
         return set()
 
-    monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect_skills)
     monkeypatch.setattr(comp, "_acollect_window_uris", fake_collect_windows)
-    comp._skills_cache = {"skill://srv/demo"}  # 与采集一致 → 跳过
+
+    # 基线：先真实注册一轮并结算 emit（集合比较的「相等」条件成立）
+    await comp._restage_mcp_skills()
+    await comp._skill_debouncer.aflush()
+    baseline_emits = client.update_skills_called
+    assert comp.get_skill_ref("mcp:srv:demo") is not None
+
+    calls: list[int] = []
+    orig = comp._restage_mcp_skills
+
+    async def spy(bundle_id: str | None = None) -> list[str]:
+        calls.append(1)
+        return await orig(bundle_id)
+
+    monkeypatch.setattr(comp, "_restage_mcp_skills", spy)
 
     await comp._on_manager_change(SimpleNamespace(root=ResourceListChangedNotification()))  # type: ignore[arg-type]
-    # #210：阴性断言必须在**后台轮次结算之后**才有效 —— 否则「0 次」可能只是任务还没跑（假绿）
+    # #210：阳性/阴性断言都必须在**后台轮次结算之后**才有效（否则「0 次」可能只是任务还没跑）
     await _settle_resource_refresh(comp)
-    assert restaged["n"] == 0
-    assert client.update_skills_called == 0
+    await comp._skill_debouncer.aflush()
+
+    assert calls == [1], "list_changed 必须无条件重刷（旧全局集合比较会短路为 0）"
+    assert client.update_skills_called == baseline_emits, "无真实变化不得发 server:update_skills"
 
 
 @pytest.mark.asyncio
@@ -347,13 +322,13 @@ async def test_resource_updated_non_skill_non_window_no_emit(tmp_path: Path, mon
 
 
 # ===========================================================================
-# boot_up SKILL 子系统启动三步接线（解析 Home → 重物化 → 填充缓存）
+# boot_up SKILL 子系统启动两步接线（解析 Home → 重物化）
 # ===========================================================================
 @pytest.mark.asyncio
 async def test_boot_up_wires_skill_subsystem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """boot_up 三步接线集成缝隙守护：注入 skill_home，断言 Home 解析落盘 + Registry 被填充 + 缓存 seed。
+    """boot_up 接线集成缝隙守护：注入 skill_home，断言 Home 解析落盘 + Registry 被填充。
 
-    三个子步骤各有直测；本测试守护它们在 boot_up 中被**按序接线**且结果落到实例状态。
+    两个子步骤各有直测；本测试守护它们在 boot_up 中被**按序接线**且结果落到实例状态。
     """
     from a2c_smcp.computer.mcp_clients.manager import MCPServerManager
 
@@ -373,11 +348,7 @@ async def test_boot_up_wires_skill_subsystem(tmp_path: Path, monkeypatch: pytest
         comp.skill_registry.register({"name": "mcp:srv:boot", "source": "mcp:srv", "path": str(pkg)})
         return ["mcp:srv:boot"]
 
-    async def fake_collect() -> set[str]:
-        return {"skill://srv/boot"}
-
     monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect)
 
     await comp.boot_up()
 
@@ -386,8 +357,6 @@ async def test_boot_up_wires_skill_subsystem(tmp_path: Path, monkeypatch: pytest
     assert comp._skill_home.is_dir()
     # 2) Registry 被重物化填充 / Registry populated by restage
     assert comp.get_skill_ref("mcp:srv:boot") is not None
-    # 3) skill:// 缓存被 seed / cache seeded
-    assert comp._skills_cache == {"skill://srv/boot"}
 
     await comp.shutdown()
 
@@ -441,12 +410,8 @@ async def test_boot_up_starts_user_watcher_and_shutdown_stops(tmp_path: Path, mo
     async def fake_restage(server_name: str | None = None) -> list[str]:
         return []
 
-    async def fake_collect() -> set[str]:
-        return set()
-
     monkeypatch.setattr(MCPServerManager, "ainitialize", _noop_ainit)
     monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect)
 
     await comp.boot_up()
     assert comp._skill_watcher is not None
@@ -473,12 +438,8 @@ async def test_boot_up_no_user_watcher_when_no_roots(tmp_path: Path, monkeypatch
     async def fake_restage(server_name: str | None = None) -> list[str]:
         return []
 
-    async def fake_collect() -> set[str]:
-        return set()
-
     monkeypatch.setattr(MCPServerManager, "ainitialize", _noop_ainit)
     monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect)
 
     await comp.boot_up()
     assert comp._skill_watcher is not None
@@ -548,12 +509,8 @@ async def test_end_to_end_real_watch_event_triggers_emit(tmp_path: Path, monkeyp
     async def fake_restage(server_name: str | None = None) -> list[str]:
         return []
 
-    async def fake_collect() -> set[str]:
-        return set()
-
     monkeypatch.setattr(MCPServerManager, "ainitialize", _noop_ainit)
     monkeypatch.setattr(comp, "_restage_mcp_skills", fake_restage)
-    monkeypatch.setattr(comp, "_acollect_skill_refs", fake_collect)
 
     await comp.boot_up()
     assert comp._skill_watcher is not None and comp._skill_watcher.is_running is True

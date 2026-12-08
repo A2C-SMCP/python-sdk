@@ -362,6 +362,10 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Fixed
 
+- **同 URI 多 MCP server 的 SKILL 刷新被全局集合短路（#323，`#317 A` 残余，无 wire 变更）**：
+  `ResourceListChanged` 的 skill 路径此前用**全局** `skill://` URI 并集（source-blind 且根/子资源口径不一）做「集合未变则跳过」——两个 server 共享同一 URI 时，单个 source 的移除/重新声明不改变并集，导致 `mcp:<a>:demo` 陈旧残留或静默缺项（`client:get_skills` 与协议 skill.md §5「成功全量列表为移除权威」不符）。现改为 **list_changed 无条件全量重刷**（对齐 rust-sdk），`server:update_skills` 仍只由统一结算触发（registry 真实变化 / eager 首装 / 惰性首装超时补发，§4.4）；单飞锁与脏位合并保证通知风暴不放大为重复枚举。同时移除已无读取方的 `_skills_cache` 镜像及其派生比较。**成本说明**：list_changed 现在会对全部已连接 mcp 源做一轮枚举+物化（与 rust-sdk 一致）；`archive` 源会在每次通知时重新下载。若后续成为热点，可选优化：per-source 短路（仍以成功全量列表为准）或最小刷新间隔，留作 follow-up。
+- **staging 原子换入回滚失败时 registry 暴露悬空 active ref（#323，对齐 rust-sdk `old_version_lost`）**：
+  `work → final` 失败且备份回滚也失败时，旧包滞留 `.old-*`、`final` 缺失，但旧 ref 仍可被判为活跃（`get_skill` / 资源读取指向不存在路径，直到下一轮磁盘自愈）。现置为 **fail-closed**：`final` 缺失即立即 `unregister` 该 name（其它 skill 不受影响），下一轮成功 staging 重新入册。
 - **enable 失败回滚未恢复「操作前状态」，且失败不结构化（#289，对齐 [protocol#83](https://github.com/A2C-SMCP/a2c-smcp-protocol/issues/83) / [Discussion #82](https://github.com/A2C-SMCP/a2c-smcp-protocol/discussions/82) 裁决 C，镜像 rust-sdk#306）**：
   `plugin enable` 失败时此前只保证恢复本 scope 的 `enabledPlugins` raw 值，不判定合并视图、不清理 register
   失败的 server、且 register / staging 阶段的裸异常会以 traceback 逃出 CLI。现按 runtime-contract §2.4 对齐：

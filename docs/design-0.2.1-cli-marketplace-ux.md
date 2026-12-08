@@ -666,8 +666,8 @@ settings.json（意图/治理层）独立按 §5.1/§5.4 合并。
 变更源                       缓存失效                            emit_update_skills（debounce 300ms）
 ─────────────────────────────────────────────────────────────────────────────────────────
 [plugin install/uninstall    → SkillRegistry.invalidate()       → SocketIO emit
- plugin enable/disable         + _acollect_skill_refs cache     ↓
- marketplace add/refresh       + manager.list_skill_resources   server:update_skills
+ plugin enable/disable         + Registry 真实变化门控（#323）   ↓
+ marketplace add/refresh       + 重枚举/重物化                   server:update_skills
  marketplace remove]           cache 清                          ↓ (server 广播)
                                                                  notify:update_skills
 [file watcher: user/project   → 同上 (debounce 300ms)            ↓ (Agent 自动重拉)
@@ -676,6 +676,10 @@ settings.json（意图/治理层）独立按 §5.1/§5.4 合并。
 [_on_manager_change ResourceListChanged → 同上 (现有 desktop 流程，扩展并行 skill:// 分支)
  ResourceUpdated(skill://)]
 ```
+
+> **#323 起**：`ResourceListChanged` 的 skill 路径不再维护 `_skills_cache` / `_acollect_skill_refs`
+> 集合缓存与比较（全局 URI 并集 source-blind）；list_changed 只作失效提示 → 无条件全量重刷，
+> `server:update_skills` 由 registry 真实变化 / eager 首装 / 惰性首装超时补发（§4.4）门控。
 
 > **双广播**：上图是 **skill 维度**（emit_update_skills）。`plugin install/uninstall/enable/disable` 因统辖其携带的 MCP server config（决策 #6），同时会**起停 bundled MCP server**——server 起停引发的工具集变化经现有 `server:update_tool_list → notify:update_tool_list` 路径独立广播（与 skill emit 并行，互不替代）。即一次 `plugin disable` 触发**两条**通知：少了 skills（update_skills）+ 少了 tools（update_tool_list）。
 

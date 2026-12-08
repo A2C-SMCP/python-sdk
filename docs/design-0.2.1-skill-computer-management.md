@@ -218,7 +218,7 @@ blob_handle = base64url( msgpack({
 ### 5.1 接入点 `a2c_smcp/computer/computer.py`
 
 - 持有 `SkillRegistry`（仿持有 `mcp_manager`，`computer.py:98`）。
-- 扩展 `_on_manager_change`（`computer.py:187-257`，现仅 `window://`）：**并行**新增 `skill://` 分支——`ResourceListChanged` 重枚举 `skill://` 集合、`ResourceUpdated(skill://)` 重物化该 SKILL → 增量物化 → `emit_update_skills`。仿 `_acollect_window_uris`（`:259-271`）新增 `_acollect_skill_refs` 缓存对比（集合相同跳过，仅 DEBUG）。
+- 扩展 `_on_manager_change`（`computer.py:187-257`，现仅 `window://`）：**并行**新增 `skill://` 分支——`ResourceListChanged` 重物化 mcp 源、`ResourceUpdated(skill://)` 重物化该 SKILL → 增量物化 → `emit_update_skills`。（#323 起：`ResourceListChanged` 只作失效提示，**无条件全量重刷**；不再维护 `_skills_cache` / `_acollect_skill_refs` 集合缓存与比较——全局 URI 并集是 source-blind 的；wire 通知由 `_settle_skill_refresh_notifications` 按 registry 真实变化 / eager 首装 / 惰性首装超时补发门控。）
 - 新增 marketplace/user 源本地探测（启动 reconcile + 显式 refresh 入口；机制 SDK 自决，与 `window://` 探测同构）。**`user` 源探测含全部登记工作目录的 `<workdir>/.tfrobot/skills/` watcher**（能力发现层、全局并集、不随 active workdir 切换；见 §2.1 注与 CLI-UX §5.0/§5.1）。
 - 委托方法 `get_skills` / `get_skill` / `get_blob`（仿 `get_resources` 委托 `manager`，但委托 `SkillRegistry`/`staging`/`sandbox`）。
 

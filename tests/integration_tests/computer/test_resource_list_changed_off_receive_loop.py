@@ -119,7 +119,8 @@ async def test_resources_list_changed_does_not_disable_server(tmp_path: Path) ->
 async def test_resources_updated_skill_content_rematerializes(tmp_path: Path) -> None:
     """#210 ③ 路径：``resources/updated(skill://…)``（URI 集合**不变**）仍须重物化并上报。
 
-    这条路径若复用集合脏位，会被 ``new_skills == _skills_cache`` 挡掉 → Registry 永远停在旧内容。
+    这条路径若复用集合脏位，会被「集合未变」挡掉 → Registry 永远停在旧内容（#323 起集合比较已删除，
+    ②③ 分设脏位只为通知语义不同）。
     """
     computer = Computer(
         name="comp-210-skill",
