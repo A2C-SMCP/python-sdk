@@ -26,6 +26,9 @@ from __future__ import annotations
 import re
 
 from a2c_smcp.utils.diagnostics import exception_text
+
+#: 方向覆写 / 零宽 / 行分隔符的判据已收口到 :mod:`a2c_smcp.utils.display_chars`（#322）：与 settings
+#: 诊断面共享显式码位表；本别名保留原函数名（单出口函数体锁与变异矩阵匹配 `_scrub_spoofing_chars(...)`）。
 from a2c_smcp.utils.display_chars import scrub_spoofing_chars as _scrub_spoofing_chars
 from a2c_smcp.utils.git_url import escape_unsafe_chars
 
@@ -33,8 +36,6 @@ from a2c_smcp.utils.git_url import escape_unsafe_chars
 #: 常见的多行 tool description 变成 `line1\x0aline2`）。
 _KEEP_WHITESPACE = frozenset("\n\t")
 
-#: 方向覆写 / 零宽 / 行分隔符的判据已收口到 :mod:`a2c_smcp.utils.display_chars`（#322）：与 settings
-#: 诊断面共享显式码位表；本别名保留原函数名（单出口函数体锁与变异矩阵匹配 `_scrub_spoofing_chars(...)`）。
 _WHITESPACE_SPLIT = re.compile(r"([\n\t])")
 
 
@@ -117,9 +118,9 @@ def display_exception(exc: BaseException) -> str:
     异常回显的**展示安全出口**（#310）/ Safe exception text for display.
 
     :func:`~a2c_smcp.utils.diagnostics.exception_text` 负责脱敏（pydantic ``input_value`` / git URL
-    userinfo / 路径 token 不外泄），但**不做** markup 转义，也**不处理 Cf 族**（方向覆写 / 零宽；它只经
-    ``escape_unsafe_chars`` 处理 Cc/Cs）。故本函数补两步：:func:`_scrub_spoofing_chars` 清 Cf/Zl/Zp，
-    :func:`rich.markup.escape` 中和 markup。
+    userinfo / ``loc`` 段凭据 / 路径 token 不外泄）**并**在 #322 起于单一返回处清 Cf/Zl/Zp，但**不做**
+    markup 转义。故本函数补 :func:`rich.markup.escape` 中和 markup；:func:`_scrub_spoofing_chars` 保留为
+    幂等防线（`exception_text` 未来退化时展示路径仍安全，单出口函数体锁也依赖此调用）。
 
     函数自身绝不抛（错误回显若二次抛出会顶替原异常）。
 

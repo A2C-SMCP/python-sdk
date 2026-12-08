@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import io
+import logging
 from typing import Any
 
 import pytest
@@ -66,6 +68,35 @@ def test_exception_text_scrubs_bidi_in_validation_loc() -> None:
     text = exception_text(_loc_validation_error("safe\u202eevil"))
     assert "\u202e" not in text
     assert "safe evil" in text
+
+
+def test_exception_text_scrubs_bidi_in_generic_prose() -> None:
+    """通用散文分支同样要在**单一返回**处清 Cf（#322 终审 🟡1）。"""
+    text = exception_text(ValueError("safe\u202eevil"))
+    assert "\u202e" not in text
+    assert "safe evil" in text
+
+
+def test_exception_text_bidi_scrubbed_at_real_log_sink() -> None:
+    """真实 logger + StreamHandler：直连日志消费方（无 display_exception 后清洗）不得输出 RLO。"""
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    logger = logging.getLogger("a2c_smcp.test.diagnostics.bidi")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        logger.error("boom: %s", exception_text(ValueError("safe\u202eevil")))
+    finally:
+        logger.removeHandler(handler)
+    assert "\u202e" not in buf.getvalue()
+
+
+def test_pydantic_error_text_redacts_loc_by_default() -> None:
+    """``pydantic_error_text`` 的默认段漏斗：直连调用方（plugin_pool / manifest）也不得过凭据。"""
+    err = _loc_validation_error("https://alice:SUPER_SECRET_PW@host")
+    text = pydantic_error_text(err)
+    assert "SUPER_SECRET_PW" not in text and "alice" not in text
+    assert "https://host/" in text
 
 
 def test_loggable_params_redacts_env_headers_command_and_args() -> None:

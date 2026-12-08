@@ -1120,10 +1120,12 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   `display_width()` 改按 Rich 实际渲染宽度（`cell_len(Text.from_markup(display_text(value)).plain)`，
   CJK / 全角 / 组合字符 / 反斜杠转义准确；制表符与多行限制文档化）；新增 `display_repr()` 统一 16 处手写
   `escape(repr(...))`（repr 先于 markup 转义，#310 的 `escape(x)!r` 顺序缺陷类由此免疫）；
-  `exception_text()` 的 pydantic `ValidationError.loc` 段过段级凭据漏斗并清 Cf 族——`server add` 的手编
-  env 键写成**字面** `https://alice:pw@host` 时 REPL 失败行/日志只显示 `https://host/`（percent-encoded /
-  NFKC 全角形态随 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)）；`display.py` 与
-  `settings.schema` 的不可见字符判据共享 `utils/display_chars.py` 单一码位表（行为不变，对拍锁定）。
+  `exception_text()` 在**单一返回**处对全部分支清 Cf 族，且 pydantic `ValidationError.loc` 段默认过段级
+  凭据漏斗（`pydantic_error_text` 缺省注入；plugin inputs / manifest 等直连调用方同样受保护）——`server
+  add` 的手编 env 键写成**字面** `https://alice:pw@host` 时 REPL 失败行/日志只显示 `https://host/`
+  （percent-encoded / NFKC 全角形态随 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)）；
+  `display.py` 与 `settings.schema` 的不可见字符判据共享 `utils/display_chars.py` 单一码位表（行为不变，
+  对拍锁定）。
 
 ### Fixed（#316 Agent 自动重连使用过期认证凭据）
 

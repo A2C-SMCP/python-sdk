@@ -105,6 +105,13 @@ T_GUARD_BAD_SHAPES = GUARD + "::TestGuardDetectsKnownBadShapes::test_known_bad_s
 T_REPL_LOC = T_REPL_REDACTION + "::test_repl_failure_line_redacts_userinfo_in_validation_loc"
 T_DIAG_LOC = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_redacts_userinfo_in_validation_loc"
 T_DIAG_BIDI_LOC = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_scrubs_bidi_in_validation_loc"
+T_DIAG_PROSE = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_scrubs_bidi_in_generic_prose"
+T_DIAG_LOG_SINK = "tests/unit_tests/utils/test_diagnostics.py::test_exception_text_bidi_scrubbed_at_real_log_sink"
+T_DIAG_DEFAULT = "tests/unit_tests/utils/test_diagnostics.py::test_pydantic_error_text_redacts_loc_by_default"
+T_PLUGIN_POOL = (
+    "tests/unit_tests/computer/inputs/test_plugin_inputs_prefix.py::test_plugin_input_validation_warning_redacts_credential_loc_key"
+)
+T_GUARD_CLASS_SCOPE = GUARD + "::TestGuardClassScope"
 T_SCRUB_RANGES = (
     "tests/unit_tests/computer/settings/test_schema.py::TestScrubDiagnosticChars::test_replaces_bidi_and_line_separators"
 )
@@ -131,7 +138,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         "M3 单一出口 display_exception 去掉 markup 转义",
         ((DISPLAY, "    return escape(_scrub_spoofing_chars(exception_text(exc)))", "    return exception_text(exc)"),),
-        (T_SINGLE_EXIT_EXC, T_HELPER_EXC, T_EXC_BIDI),
+        (T_SINGLE_EXIT_EXC, T_HELPER_EXC),
     ),
     Mutation(
         "M4 单一出口 display_exception 回退 str(exc)（丢脱敏）",
@@ -303,7 +310,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         (T_GUARD, T_PICKER),
     ),
     Mutation(
-        "M20 display_exception 去 Cf 清洗（方向覆写直通）",
+        "M20 display_exception 去 Cf 清洗（幂等防线退化）",
         (
             (
                 DISPLAY,
@@ -311,7 +318,7 @@ MUTATIONS: tuple[Mutation, ...] = (
                 "    return escape(exception_text(exc))",
             ),
         ),
-        (T_EXC_BIDI,),
+        (T_HELPER_EXC,),
     ),
     Mutation(
         "M21 dangling 行外层方括号不转义（reason 被当标签吞掉）",
@@ -370,17 +377,6 @@ MUTATIONS: tuple[Mutation, ...] = (
         "M26 display_repr 顺序反转（escape 后再 repr）",
         ((DISPLAY, "    return display_text(repr(value))", "    return repr(display_text(value))"),),
         (T_REPR_EXACT, T_REPR_ORDER, T_REPR_BODY),
-    ),
-    Mutation(
-        "M27 exception_text 丢 loc 段凭据漏斗",
-        (
-            (
-                DIAGNOSTICS,
-                "            return pydantic_error_text(exc, sanitize_segment=_sanitize_loc_segment)",
-                "            return pydantic_error_text(exc)",
-            ),
-        ),
-        (T_REPL_LOC, T_DIAG_LOC),
     ),
     Mutation(
         "M28 守卫 console.rule 通道失效",
@@ -464,26 +460,59 @@ MUTATIONS: tuple[Mutation, ...] = (
         (T_GUARD_SAFE_REBINDING,),
     ),
     Mutation(
-        "M35 helper 自证忽略绑定来源（同名重绑定假阴）",
+        "M35 守卫类体作用域不跳过（方法/嵌套类假阴与假阳）",
         (
             (
                 GUARD,
-                "        if name in VERIFIED_HELPER_CALLS and name in _safe_names_at(sub, scopes, parents):",
-                "        if name in VERIFIED_HELPER_CALLS:",
+                "            if isinstance(current, ast.ClassDef) and chain:",
+                "            if isinstance(current, ast.ClassDef) and False:",
+            ),
+        ),
+        (T_GUARD_CLASS_SCOPE,),
+    ),
+    Mutation(
+        "M36 exception_text 单一返回丢 Cf 清洗（直连日志可被方向覆写伪造）",
+        (
+            (
+                DIAGNOSTICS,
+                "        return scrub_spoofing_chars(text)",
+                "        return text",
+            ),
+        ),
+        (T_DIAG_BIDI_LOC, T_DIAG_PROSE, T_DIAG_LOG_SINK),
+    ),
+    Mutation(
+        "M37 pydantic_error_text 默认段漏斗失活（直连调用方回显凭据）",
+        (
+            (
+                DIAGNOSTICS,
+                "    sanitize_segment: Callable[[str], str] | None = sanitize_segment_for_diagnostics,",
+                "    sanitize_segment: Callable[[str], str] | None = None,",
+            ),
+        ),
+        (T_REPL_LOC, T_DIAG_LOC, T_DIAG_DEFAULT, T_PLUGIN_POOL),
+    ),
+    Mutation(
+        "M38 helper 自证只看存在性（混合/附加表达式假阴）",
+        (
+            (
+                GUARD,
+                "    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names)",
+                "    return any(isinstance(sub, ast.Call) and _call_name(sub) in VERIFIED_HELPER_CALLS for sub in ast.walk(node.value))",
             ),
         ),
         (T_GUARD_BAD_SHAPES,),
     ),
     Mutation(
-        "M36 loc 段漏斗丢 Cf 清洗（日志消费方可被方向覆写伪造）",
+        "M39 helper 名称后续重绑定仍按已自证放行",
         (
             (
-                DIAGNOSTICS,
-                "    return scrub_spoofing_chars(sanitize_segment_for_diagnostics(segment))",
-                "    return sanitize_segment_for_diagnostics(segment)",
+                GUARD,
+                "        if binding is not None and binding.position == definition:",
+                "        if binding is not None:",
             ),
         ),
-        (T_DIAG_BIDI_LOC,),
+        (T_GUARD_BAD_SHAPES,),
     ),
 )
 

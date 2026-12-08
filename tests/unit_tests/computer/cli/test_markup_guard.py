@@ -96,49 +96,100 @@ class _ReturnCollector(ast.NodeVisitor):
         """同上。"""
 
 
-def _return_is_verified(node: ast.Return, scopes: dict[int, dict[str, list[_Binding]]], parents: dict[int, ast.AST]) -> bool:
-    """``return`` 表达式里是否含有**绑定安全**的安全出口调用。
+#: 数值函数的白名单：只用于给 `_padding` 一类「空白串 × 数值」的补齐表达式建模。
+_SAFE_NUMERIC_CALLS = frozenset({"max", "min", "abs", "int", "float", "round"})
 
-    只是「函数体里出现过 ``escape(``」不够：攻击形态 ``escape = html_escape; return escape(repr(n))``
-    或 ``display_text('x'); return repr(n)`` 都能骗过按名字的粗检（#322 复审 🟡2）。要求：调用必须位于
-    **返回表达式子树**内，且该名字在调用点的词法作用域里最后一次绑定来自安全 import。
+
+def _numeric_parameter_names(node: ast.FunctionDef) -> frozenset[str]:
+    """helper 里带 ``int``/``float`` 注解的形参名（数值表达式的可证明叶子）。"""
+    names: set[str] = set()
+    arguments = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg]
+    for argument in arguments:
+        if argument is None or argument.annotation is None:
+            continue
+        annotation = argument.annotation
+        if isinstance(annotation, ast.Name) and annotation.id in {"int", "float"}:
+            names.add(argument.arg)
+    return frozenset(names)
+
+
+def _is_numeric_expr(node: ast.expr, numeric_names: frozenset[str]) -> bool:
+    """表达式是否只能产出数字（常量 / 数值形参 / 数值调用 / 数值运算）。"""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+    if isinstance(node, ast.Name):
+        return node.id in numeric_names
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _is_numeric_expr(node.operand, numeric_names)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+        return _is_numeric_expr(node.left, numeric_names) and _is_numeric_expr(node.right, numeric_names)
+    if isinstance(node, ast.IfExp):
+        return _is_numeric_expr(node.body, numeric_names) and _is_numeric_expr(node.orelse, numeric_names)
+    if isinstance(node, ast.Call):
+        name = _call_name(node)
+        if name == "display_width":
+            return True
+        if name in _SAFE_NUMERIC_CALLS:
+            return all(_is_numeric_expr(argument, numeric_names) for argument in node.args)
+    return False
+
+
+def _is_whitespace_constant(node: ast.expr) -> bool:
+    """字面空白串（`_padding` 只允许由空白乘数值生成补齐）。"""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip() == ""
+
+
+def _is_safe_padding_expr(node: ast.expr, numeric_names: frozenset[str]) -> bool:
+    """``<空白字面量> * <数值表达式>``：`_padding` 的显式安全模型（其余 BinOp 一律不放行）。"""
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return False
+    return (_is_whitespace_constant(node.left) and _is_numeric_expr(node.right, numeric_names)) or (
+        _is_whitespace_constant(node.right) and _is_numeric_expr(node.left, numeric_names)
+    )
+
+
+def _return_is_verified(
+    node: ast.Return,
+    scopes: dict[int, dict[str, list[_Binding]]],
+    parents: dict[int, ast.AST],
+    numeric_names: frozenset[str],
+) -> bool:
+    """**整个 return 表达式**是否安全（而非「子树里出现过某个安全调用」）。
+
+    ``display_repr(n) if ... else repr(n)`` / ``display_repr(n) + n`` 这类混合表达式必须判不安全
+    （#322 终审 🟡2）。白名单与 sink 判定同源：复用 :func:`_is_safe_expr`；`_padding` 的
+    ``" " * max(0, width - display_width(value))`` 用显式数值模型单独证明。
     """
     if node.value is None:
         return False
-    for sub in ast.walk(node.value):
-        if not isinstance(sub, ast.Call):
-            continue
-        name = _call_name(sub)
-        if name == "display_width":
-            # 纯数值调用（`_padding` 只用它算空格数），不属于字符串出口。
-            return True
-        if name in VERIFIED_HELPER_CALLS and name in _safe_names_at(sub, scopes, parents):
-            return True
-    return False
+    safe_names = _safe_names_at(node, scopes, parents) | frozenset({"display_width"})
+    return _is_safe_expr(node.value, safe_names) or _is_safe_padding_expr(node.value, numeric_names)
 
 
 def _verified_local_helpers(
     tree: ast.AST,
     scopes: dict[int, dict[str, list[_Binding]]],
     parents: dict[int, ast.AST],
-) -> frozenset[str]:
-    """筛出「定义在本文件、且**每条 return** 都真的返回安全出口结果」的本地 helper 名。
+) -> dict[str, tuple[int, int]]:
+    """筛出「定义在本文件、且**每条 return 都整体安全**」的本地 helper（名字 → 定义位置）。
 
-    只看名字或函数体出现过调用都不够：把同名函数改写成直接返回原始值、或加一行无用的
-    ``display_text(...)`` 再返回 repr，守卫都不能继续放行（#322 复审 🟡2）。判定用 AST：
-    收集本 helper 自己的 ``return``（不进嵌套作用域），逐个检查返回表达式子树里的安全调用及其
-    词法绑定。
+    只看名字或函数体出现过调用都不够：把同名函数改写成直接返回原始值、加一行无用的
+    ``display_text(...)`` 再返回 repr、或写 ``safe(x) if cond else repr(x)``，守卫都不能继续放行
+    （#322 终审 🟡2）。返回定义位置供调用点核对「最后一次绑定仍是这个 def」（#322 终审 🟡3）。
     """
-    verified: set[str] = set()
+    verified: dict[str, tuple[int, int]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef) or node.name not in SAFE_LOCAL_HELPERS:
             continue
         collector = _ReturnCollector()
         for statement in node.body:
             collector.visit(statement)
-        if collector.returns and all(_return_is_verified(child, scopes, parents) for child in collector.returns):
-            verified.add(node.name)
-    return frozenset(verified)
+        numeric_names = _numeric_parameter_names(node)
+        if collector.returns and all(
+            _return_is_verified(child, scopes, parents, numeric_names) for child in collector.returns
+        ):
+            verified[node.name] = (node.lineno, node.col_offset)
+    return verified
 
 
 #: 纯数值调用：结果只能是数字，不含 markup 字符。
@@ -385,43 +436,85 @@ def _parent_map(tree: ast.AST) -> dict[int, ast.AST]:
     return parents
 
 
-def _safe_names_at(
+def _scope_chain(
     node: ast.AST,
     scopes: dict[int, dict[str, list[_Binding]]],
     parents: dict[int, ast.AST],
-) -> frozenset[str]:
-    """调用点可见、且**最后一次绑定**来自安全 import 的名字（按词法作用域链）。
+) -> list[ast.AST]:
+    """调用点的词法作用域链（由内向外）。
 
-    沿作用域链由内向外，第一个绑定该名字的作用域说了算：本作用域只看调用位置之前的绑定（之后绑定
-    是 ``UnboundLocalError``），外层作用域取最后一次绑定（调用时机未知，保守）。
+    类体作用域**只对直接位于该 class body 的代码可见**：方法 / 嵌套函数 / 嵌套类 / 推导式都看不到
+    外层类体名（Python 语义：``class C: x = 1; def m(): return x`` 与 ``class A: x=1; class B: y=x``
+    都是 NameError）。因此链上**非最内层**的 ClassDef 一律跳过（#322 终审 🟡4）。
     """
     chain: list[ast.AST] = []
     current = parents.get(id(node))
     while current is not None:
         if id(current) in scopes:
-            chain.append(current)
+            if isinstance(current, ast.ClassDef) and chain:
+                pass  # 不是直接位于该 class body（中间隔了函数/类/推导式）→ 类体名不可见
+            else:
+                chain.append(current)
         current = parents.get(id(current))
+    return chain
+
+
+def _last_visible_binding(
+    name: str,
+    node: ast.AST,
+    scopes: dict[int, dict[str, list[_Binding]]],
+    parents: dict[int, ast.AST],
+) -> _Binding | None:
+    """名字在调用点的**最后一次可见绑定**：本作用域看调用位置之前，外层取最后一次（保守）。"""
+    chain = _scope_chain(node, scopes, parents)
+    position = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+    for index, scope in enumerate(chain):
+        events = scopes[id(scope)].get(name)
+        if not events:
+            continue
+        if index == 0:
+            visible = [binding for binding in events if binding.position <= position]
+            return visible[-1] if visible else None
+        return events[-1]  # 调用时机未知：外层按最后一次绑定保守判定
+    return None
+
+
+def _safe_names_at(
+    node: ast.AST,
+    scopes: dict[int, dict[str, list[_Binding]]],
+    parents: dict[int, ast.AST],
+) -> frozenset[str]:
+    """调用点可见、且**最后一次绑定**来自安全 import 的名字（按词法作用域链）。"""
+    chain = _scope_chain(node, scopes, parents)
     if not chain:
         return frozenset()
-    position = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
     names: set[str] = set()
     for scope in chain:
         names.update(scopes[id(scope)])
-    safe: set[str] = set()
+    safe = set()
     for name in names:
-        for index, scope in enumerate(chain):
-            events = scopes[id(scope)].get(name)
-            if not events:
-                continue
-            if index == 0:
-                visible = [binding for binding in events if binding.position <= position]
-                binding = visible[-1] if visible else None
-            else:
-                binding = events[-1]
-            if binding is not None and binding.safe:
-                safe.add(name)
-            break  # 第一个绑定该名字的作用域说了算
+        binding = _last_visible_binding(name, node, scopes, parents)
+        if binding is not None and binding.safe:
+            safe.add(name)
     return frozenset(safe)
+
+
+def _verified_helpers_at(
+    node: ast.AST,
+    verified: dict[str, tuple[int, int]],
+    scopes: dict[int, dict[str, list[_Binding]]],
+    parents: dict[int, ast.AST],
+) -> frozenset[str]:
+    """已自证 helper 中，**调用点的最后一次绑定仍是那个 FunctionDef** 的名字（#322 终审 🟡3）。
+
+    防止「定义安全 helper 后再 ``_server_name_for_display = lambda n: n``」被无条件放行。
+    """
+    helpers = set()
+    for name, definition in verified.items():
+        binding = _last_visible_binding(name, node, scopes, parents)
+        if binding is not None and binding.position == definition:
+            helpers.add(name)
+    return frozenset(helpers)
 
 
 def _string_fragments(node: ast.expr) -> list[ast.expr | ast.FormattedValue]:
@@ -573,7 +666,7 @@ def find_violations(*roots: Path) -> list[Violation]:
         verified = _verified_local_helpers(tree, scopes, parents)
         for node in ast.walk(tree):
             # 安全名字 = 该调用点词法可见、且最后绑定来自安全 import 的名字 + 本文件自证过的 helper。
-            safe_names = _safe_names_at(node, scopes, parents) | verified
+            safe_names = _safe_names_at(node, scopes, parents) | _verified_helpers_at(node, verified, scopes, parents)
             if isinstance(node, ast.Assign):
                 # ``table.title = f"...{x}"`` 也是 markup 通道（Table 标题在渲染时解析）。
                 for target in node.targets:
@@ -776,6 +869,15 @@ class TestGuardDetectsKnownBadShapes:
             # 安全调用不在 return 子树内：不能让无关的安全调用给 helper 背书（#322 复审 🟡2）
             ('def _server_name_for_display(n):\n    display_text("x")\n    return repr(n)\n'
              'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            # 整个 return 表达式必须安全：混合分支不得因一个安全调用而放行（#322 终审 🟡2）
+            ('def _server_name_for_display(n):\n    return display_repr(n) if n.isascii() else repr(n)\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            ('def _server_name_for_display(n):\n    return display_repr(n) + n\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
+            # 已自证 helper 被后续重绑定：调用点最后绑定不再是那个 def（#322 终审 🟡3）
+            ('def _server_name_for_display(n):\n    return display_repr(n)\n'
+             '_server_name_for_display = lambda n: n\n'
+             'console.print(f"{_server_name_for_display(name)}")', "_server_name_for_display(name)"),
         ],
     )
     def test_known_bad_shape_is_flagged(self, tmp_path: Path, snippet: str, expected_fragment: str) -> None:
@@ -896,6 +998,47 @@ class TestGuardImportRebinding:
         (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet + "\n", encoding="utf-8")
         violations = find_violations(tmp_path)
         assert not violations, f"守卫误报：{[str(v) for v in violations]}"
+
+
+class TestGuardClassScope:
+    """类体作用域对方法 / 嵌套作用域不可见（Python 语义；#322 终审 🟡4）。"""
+
+    def test_method_does_not_see_class_body_binding(self, tmp_path: Path) -> None:
+        """模块 unsafe ``html.escape`` + 类体 safe import：方法实际用模块绑定 ⇒ 必须报违规。"""
+        snippet = (
+            "from html import escape\n"
+            "class C:\n"
+            "    from rich.markup import escape\n"
+            "    def m(self):\n"
+            '        console.print(f"{escape(name)}")\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert violations, "类体 safe import 掩护了方法里的模块级 html.escape（假阴）"
+
+    def test_method_uses_module_binding_despite_class_body_shadow(self, tmp_path: Path) -> None:
+        """类体 ``escape = str`` 不得污染方法：方法实际用模块级 rich.escape ⇒ 必须放行。"""
+        snippet = (
+            "class C:\n"
+            "    escape = str\n"
+            "    def m(self):\n"
+            '        console.print(f"{escape(name)}")\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert not violations, f"类体绑定误伤了方法（假阳）：{[str(v) for v in violations]}"
+
+    def test_nested_class_body_does_not_see_outer_class(self, tmp_path: Path) -> None:
+        """``class A: x=1; class B: y=x`` 是 NameError：外层类体名对嵌套类体不可见。"""
+        snippet = (
+            "class A:\n"
+            "    escape = str\n"
+            "    class B:\n"
+            '        console.print(f"{escape(name)}")\n'
+        )
+        (tmp_path / "sample.py").write_text(_SYNTHETIC_IMPORTS + snippet, encoding="utf-8")
+        violations = find_violations(tmp_path)
+        assert not violations, f"嵌套类体误伤了模块级 rich.escape（假阳）：{[str(v) for v in violations]}"
 
 
 class TestNoHandWrittenEscapeRepr:
