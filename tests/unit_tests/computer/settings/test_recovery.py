@@ -1082,6 +1082,8 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
         ("malformed: https://bob:t0ken@example.com/alice%3Apw%40internal", ("t0ken", "alice%3A"), "malformed"),
         # F1：query 里的字面 @ + 编码 authority（复审 🔴 的 reason 轴同族）
         ("malformed: https://alice%3Apw%40host/repo?x=a@b", ("alice%3A", "pw%40"), "malformed"),
+        # 字面单字母用户名（若 drive 分支放宽为 ^[A-Za-z]: 会泄漏，复审 🟡4）
+        ("invalid path: POSIX path must be absolute: 'x:pw@host'", ("x:", "pw@"), "invalid path"),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1113,13 +1115,64 @@ def test_sanitize_settings_reason_keeps_drive_path_readable(path: str) -> None:
     assert sanitize_settings_reason(reason) == reason
 
 
-def test_sanitize_settings_reason_redacts_credential_drive_path() -> None:
-    """drive 路径 token 走路径轴 fail-closed：路径段里的编码凭据仍整值占位。"""
+@pytest.mark.parametrize(
+    ("path", "secrets"),
+    [
+        # 路径段编码凭据 → 路径轴 decode-chain fail-closed
+        ("C:repos/alice%3Apw%40host/x", ("alice%3A", "pw%40")),
+        # scp-like：user 位 PAT 不得因盘符前缀而蒙混过关（字面 / 编码形态）
+        ("C:repos/glpat-xxx@host:path", ("glpat-xxx",)),
+        ("C:repos/glpat-xxx%40host%3Apath", ("glpat-xxx",)),
+    ],
+)
+def test_sanitize_settings_reason_redacts_credential_drive_path(path: str, secrets: tuple[str, ...]) -> None:
+    """drive 路径 token 的凭据（编码 userinfo / scp-like user 位）仍整值占位。"""
     from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
 
-    out = sanitize_settings_reason("invalid path: Windows path must be drive-absolute: 'C:repos/alice%3Apw%40host/x'")
+    out = sanitize_settings_reason(f"invalid path: Windows path must be drive-absolute: {path!r}")
+    for secret in secrets:
+        assert secret not in out
+    assert "<redacted-git-source>" in out
+
+
+@pytest.mark.parametrize("path", ["\\\\?\\C:\\repos\\alice@corp\\x", "\\\\.\\C:\\repos\\alice@corp\\x"])
+def test_sanitize_settings_reason_keeps_device_path_readable(path: str) -> None:
+    """复审 🟡2：``\\\\?\\`` / ``\\\\.\\`` device 前缀路径（含 ``@`` 干净段）保持可读。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    reason = f"invalid path: Windows device prefix is not supported: {path!r}"
+    assert sanitize_settings_reason(reason) == reason
+
+
+def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
+    """device 前缀 token 走路径轴 fail-closed：路径段里的编码凭据仍整值占位。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    path = "\\\\?\\C:\\repos\\alice%3Apw%40host\\x"
+    out = sanitize_settings_reason(f"invalid path: Windows device prefix is not supported: {path!r}")
     assert "alice%3A" not in out and "pw%40" not in out
     assert "<redacted-git-source>" in out
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("malformed git url: file:///home/alice@corp/repo.git", "malformed git url: file:///home/alice@corp/repo.git"),
+        ("malformed git url: https://example.com/repo@2.git", "malformed git url: https://example.com/repo@2.git"),
+        # 端口由既有 URL 漏斗规范化（丢弃），关键是**不整条占位**、host/path 可定位。
+        (
+            "malformed git url: https://example.com:443/team/alice@corp/x",
+            "malformed git url: https://example.com/team/alice@corp/x",
+        ),
+    ],
+)
+def test_sanitize_settings_reason_keeps_url_path_at_readable(reason: str, expected: str) -> None:
+    """复审 🟡1：URL **path** 里的普通 ``@``（无 ``:`` 前 ``@``）不得被 scheme 冒号误判成 userinfo。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason(reason)
+    assert out == expected
+    assert "<redacted-git-source>" not in out
 
 
 def test_sanitize_settings_reason_keeps_literal_userinfo_url_readable() -> None:

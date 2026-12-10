@@ -35,6 +35,7 @@ ownership; process materialization stays with the client (#93).
 
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -323,50 +324,119 @@ def _has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bo
     return text.rfind("@") > colon >= 0
 
 
+def _decode_chain_any(text: str, predicate: Callable[[str], bool]) -> bool:
+    """
+    原文与每个 ``percent-decode → NFKC`` 形态是否有一项满足 ``predicate``（#313）/
+    Whether any decode-chain form satisfies ``predicate``.
+
+    decode-chain 迭代的**单一入口**（名字 / reason / ``source_path`` 三轴共用）。展示面判据不得可抛：
+    解码或谓词的意外按 fail-closed（``True``）处理。
+    """
+    try:
+        return any(predicate(form) for form in _decode_chain(text))
+    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
+        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
+
+
 def _decode_chain_has_userinfo(text: str, *, strip_windows_prefixes: bool = False) -> bool:
     """
     原文与每个 ``percent-decode → NFKC`` 形态是否无法排除 userinfo（#313）/
     Whether any decode-chain form cannot rule out userinfo.
 
     与 :func:`_has_userinfo_shape` 同源（同一解码链 / 轮数上界）。名字与散文 token 默认**不剥** Windows
-    盘符前缀（见该函数 #313 说明）；路径值（``source_path`` / reason 里的 drive 路径 token）传
-    ``strip_windows_prefixes=True`` 以保留可读性。展示面判据不得可抛——:func:`_decode_chain` 的
-    ``unquote`` / ``unicodedata.normalize`` 对孤立代理项与非法 percent 实测不抛，仍以 fail-closed 兜底。
+    盘符前缀（见该函数 #313 说明）；路径值（``source_path``）传 ``strip_windows_prefixes=True`` 以保留可读性。
     """
-    try:
-        return any(
-            _has_userinfo_shape(form, strip_windows_prefixes=strip_windows_prefixes) for form in _decode_chain(text)
-        )
-    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
-        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
+    return _decode_chain_any(
+        text, lambda form: _has_userinfo_shape(form, strip_windows_prefixes=strip_windows_prefixes)
+    )
 
 
 _WHITESPACE_SPLIT_RE = re.compile(r"(\s+)")
 # 引号包裹的 repr 值（reason 内嵌的 ``{value!r}``）；token 已按空白切开，故只处理首尾配对引号。
 _QUOTED_TOKEN_RE = re.compile(r"^(?P<quote>['\"])(?P<body>.*)(?P=quote)$", re.DOTALL)
-# drive 路径 token：盘符前缀 + **首个 @ 之前**出现分隔符（`C:repos/alice@corp/x`）。
-# 单字母用户名形态（`x:pw@host`，无分隔符）不算——仍走凭据漏斗。
-_DRIVE_PATH_TOKEN_RE = re.compile(r"^[A-Za-z]:[^@]*[\\/]")
+
+
+def _windows_path_value_token(token: str) -> tuple[str, str | None] | None:
+    """
+    token 若为 Windows drive/device **路径值** → ``(原始值, 引号或 None)``；否则 ``None``（#313）.
+
+    reason 由 ``{value!r}`` 拼装，故引号 token 先 :func:`ast.literal_eval` 还原再判（device 前缀
+    ``\\\\?\\C:\\...`` 在 repr 里是双反斜杠，直接在转义串上判定会漏）。**单字母用户名**
+    （``x:pw@host``）不算路径——首个 ``@`` 之前没有分隔符即仍走凭据漏斗。
+    """
+    match = _QUOTED_TOKEN_RE.match(token)
+    if match is not None:
+        try:
+            raw = ast.literal_eval(token)
+        except (ValueError, SyntaxError):
+            return None
+        if not isinstance(raw, str):
+            return None
+        quote: str | None = match.group("quote")
+    else:
+        raw, quote = token, None
+    if _WINDOWS_DEVICE_PREFIX_RE.match(raw):
+        return raw, quote
+    if not _WINDOWS_DRIVE_PREFIX_RE.match(raw):
+        return None
+    at = raw.find("@")
+    head = raw if at < 0 else raw[:at]
+    return (raw, quote) if any(sep in head for sep in ("/", "\\")) else None
+
+
+def _sanitize_windows_path_value(raw: str) -> str:
+    """
+    Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态判，user 位 PAT
+    不得因盘符前缀蒙混），再走 :func:`sanitize_source_path`（decode-chain userinfo fail-closed + 路径轴）。
+    """
+    stripped = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", raw))
+    if _decode_chain_any(stripped, lambda form: redact_git_urls_in_text(form) != form):
+        return REDACTED_GIT_SOURCE
+    return sanitize_source_path(raw)
+
+
+def _shown_has_userinfo(shown: str) -> bool:
+    """
+    漏斗输出是否仍含 userinfo 形态（#313）/ Residual userinfo check on funnel output.
+
+    URL token 拆成 **authority** 与 **path/rest** 分别判：:func:`_has_userinfo_shape` 会把 scheme 冒号
+    当 userinfo 冒号——整条判会把 ``file:///home/alice@corp/repo.git`` / ``.../repo@2.git`` 这类
+    「path 里的普通 ``@``」误占位（散文漏斗自身约定保留它们）；拆开后 path 侧仍用整段
+    :func:`_decode_chain_has_userinfo`，跨段的 ``alice:pw/x@example.com`` 不会漏。
+    """
+    if "://" not in shown:
+        return _decode_chain_has_userinfo(shown)
+    _, remainder = shown.split("://", 1)
+    cut = len(remainder)
+    for marker in ("/", "?", "#"):
+        pos = remainder.find(marker)
+        if 0 <= pos < cut:
+            cut = pos
+    authority, rest = remainder[:cut], remainder[cut:]
+    return _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest)
 
 
 def _sanitize_reason_token(token: str) -> str:
     """
     reason 的单个空白 token → 展示值（#313）/ Display-safe single reason token.
 
-    1. **drive 路径 token**（引号可选）→ 剥引号后走 :func:`sanitize_source_path`（decode-chain 判据
-       剥盘符 + 路径轴）：``'C:repos/alice@corp/x'`` 保持可读（架构师点名的 Windows 负对照），
-       带凭据的路径仍整值占位。不这么做，散文漏斗的 scp-like 规则会把盘符冒号当 userinfo 整 token 吞掉。
+    1. **Windows drive/device 路径值 token** → :func:`_sanitize_windows_path_value`（路径轴）：
+       ``'C:repos/alice@corp/x'`` 与 ``'\\\\?\\C:\\repos\\alice@corp\\x'`` 保持可读（架构师点名的
+       Windows 负对照），带凭据的路径仍整值占位。不这么做，散文漏斗的 scp-like 规则会把盘符冒号
+       当 userinfo 整 token 吞掉。**已知边界**：「字母 + ``:`` + 首个 ``@`` 前有分隔符」即按路径处理，
+       ``x:repos/pw@host`` 会逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。
     2. 其余 → 散文漏斗 :func:`sanitize_marketplace_text`（去字面 userinfo / 清 Cf/Cc），再对**漏斗输出**
-       判 decode-chain：命中即整 token 占位。顺序不可交换——字面 userinfo URL 会被散文漏斗剥成可读
-       host/path；直接对原文判会把可读 URL 整 token 占位，又挡不住 path 段携带的凭据。
+       判 :func:`_shown_has_userinfo`：命中即整 token 占位。顺序不可交换——字面 userinfo URL 会被散文
+       漏斗剥成可读 host/path；直接对原文判会把可读 URL 整 token 占位，又挡不住 path 段携带的凭据。
     """
-    match = _QUOTED_TOKEN_RE.match(token)
-    body = match.group("body") if match is not None else token
-    if _DRIVE_PATH_TOKEN_RE.match(body):
-        safe = sanitize_source_path(body)
-        return f"{match.group('quote')}{safe}{match.group('quote')}" if match is not None else safe
+    path_value = _windows_path_value_token(token)
+    if path_value is not None:
+        raw, quote = path_value
+        safe = _sanitize_windows_path_value(raw)
+        # 引号 token 原样由 ``{value!r}`` 生成，安全值也按 repr 重排以保持一致（反斜杠 / 引号转义）。
+        return repr(safe) if quote is not None else safe
     shown = sanitize_marketplace_text(token)
-    return REDACTED_GIT_SOURCE if _decode_chain_has_userinfo(shown) else shown
+    return REDACTED_GIT_SOURCE if _shown_has_userinfo(shown) else shown
 
 
 def sanitize_settings_reason(reason: str) -> str:

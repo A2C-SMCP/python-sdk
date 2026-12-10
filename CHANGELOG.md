@@ -1086,20 +1086,26 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Fixed（#313 settings 展示面 reason 轴 + 名字漏斗编码形态）
 
-- **名字漏斗 decode-chain fail-closed（#313）**：`sanitize_marketplace_name` 在既有段/URL 漏斗前判
+- **名字漏斗 decode-chain fail-closed（#313）**：`sanitize_marketplace_name` **先**走既有段/URL 漏斗
+  （URL 漏斗剥字面 userinfo / 丢 query+fragment，段漏斗遮 path 段凭据），**再对漏斗输出**判
   `percent-decode → NFKC` 解码链（复用 `_decode_chain` / `_has_userinfo_shape`，与 `sanitize_source_path`
-  同源；判据关闭 Windows 盘符剥离，避免吃掉 `x:pw@host` 的单字母用户名）：任一形态呈 userinfo 即整值
-  `<redacted-git-source>`。`alice%3Apw%40mp`、`alice：pw＠mp`、`https://alice%3Apw%40host/repo` 不再回显；
-  `100%25done` / `repo@2.git` / `alice@corp` 等负对照保持可读；字面 userinfo URL 仍走
-  `diagnostic_url_for_display`（剥 userinfo、保留 host/path）。
-- **reason 轴单一出口（#313）**：`sanitize_settings_reason` **先**过散文漏斗，再逐空白 token 判同一
-  decode-chain 判据，命中只替换值 token（位置 / 字段 / 文案保留，分隔符不折叠）；接入
-  `format_settings_errors`（非 marketplace）与 `sanitized_marketplace_error`（marketplace report / DEBUG），
-  `readRoots[i]` 的 `invalid path: ... 'alice%3Apw%40host'` 与 URL path 段凭据不再上屏。
+  同源；判据关闭 Windows 盘符剥离，避免吃掉 `x:pw@host` 的单字母用户名）：输出任一形态仍呈 userinfo 即
+  整值 `<redacted-git-source>`。判在输出侧是关键——`alice%3Apw%40mp`、`alice：pw＠mp` 与 URL authority
+  编码残留（`https://alice%3Apw%40host/repo`，含 query 里字面 `@` 的干扰形态）不再回显；
+  `100%25done` / `repo@2.git` / `alice@corp` 等负对照与字面 userinfo URL（host/path 可读）保持不变。
+- **reason 轴单一出口（#313）**：`sanitize_settings_reason` **先**过散文漏斗，再逐空白 token 对漏斗
+  输出判同一 decode-chain 判据，命中只替换值 token（位置 / 字段 / 文案保留，分隔符不折叠）；接入
+  `format_settings_errors`（非 marketplace）与 `sanitized_marketplace_error`（marketplace report / DEBUG）。
+  `readRoots[i]` 的 `invalid path: ... 'alice%3Apw%40host'` 与 URL path 段凭据不再上屏；URL path 里的
+  普通 `@`（`file:///home/alice@corp/repo.git`）保持可读；Windows drive/device 路径值
+  （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）走路径轴保持可读，带凭据 / scp-like user 位
+  PAT 的仍整值占位。
 - **边界**：解码轮数沿用 `_MAX_CREDENTIAL_DECODE_ROUNDS`（10）；被空白劈开的 userinfo
-  （`alice:my pw@corp`）不在 reason 轴覆盖（既有散文口径，另案）；共享原语
-  `sanitize_path_for_diagnostics` 的字面 marker 早退未改（另案）。python 侧比 rust
-  `redact_git_urls_in_text` 严（rust 无 decode-chain），展示差异随镜像单对齐。
+  （`alice:my pw@corp`）不在 reason 轴覆盖（既有散文口径，另案）；reason 的 Windows 路径分支按
+  「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径逐字展示（RFC 3986 userinfo
+  不允许分隔符，结构上吞不掉合法 userinfo）。共享原语 `sanitize_path_for_diagnostics` 的字面 marker
+  早退未改（另案，不在本单范围）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），
+  展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 
