@@ -9,7 +9,8 @@
 - ``auth=None`` 原样传给 socketio；
 - **循环外**（首连 / 宿主手工连接）的异常原样透传（不包装）；重连循环内的规整见
   `tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py`。auth 异常在上游 engineio
-  处理器内的可见性随版本不同（锁定 4.12.3 下可能被吞，见 #318），本文件不断言该层。
+  处理器内的可见性随版本不同（v0.5.2 起依赖下限 engineio>=4.14 / socketio>=5.17，异常以
+  `Connect handler failed: ...` 可见；更旧上游会吞掉且消息为空），本文件不断言该层。
 
 真实重连闭环（强校验 token 的服务端）见
 ``tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py``；本文件只钉参数形态。

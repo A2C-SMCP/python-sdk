@@ -477,6 +477,17 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Changed
 
+- **依赖升级：`python-socketio>=5.17.0` / `python-engineio>=4.14.0`（#318，[#201](https://github.com/A2C-SMCP/python-sdk/issues/201) A/C 上游修复）**：
+  此前仅约束 `python-socketio (>=5.13.0,<6.0.0)`，lock 为 socketio 5.14.3 / engineio 4.12.3（**不含**上游 A/C
+  修复）；现双下限 `python-socketio (>=5.17.0,<6.0.0)` + `python-engineio (>=4.14.0,<5.0.0)`，lock 升至
+  socketio **5.19.0** / engineio **4.15.2**。
+  - **行为变化（provider 异常可见性）**：`get_connection_auth` 的异常不再被上游吞成约 1 秒后的空消息
+    `ConnectionError`，而是包装为 `ConnectionError('Connect handler failed: ...')`——仍是 socketio
+    `ConnectionError`，重连/自愈语义不变，仅错误可见性提升；provider「异常消息不得内嵌 token/secret」契约不变。
+  - 无 wire/事件/协议版本变更。`utils/reconnect.py` 依赖的上游私有接缝（`_reconnect_task` /
+    `_reconnect_abort` / `reconnecting_clients` / `_handle_reconnect` append-remove、`retry=False`）
+    已在 5.19.0 逐一复核未变（声明下限 5.17.0）。
+  - 上游 B（socketio#1594：provider 无超时）维持永久拒绝；本单不实现超时，provider 侧自带缓存/超时。
 - **`enable_plugin` 注入回调成组 + 异常类型统一（#289，嵌入式宿主升级面）**：`register_server` 现要求同时提供
   `existing_bundle_ids` **与** `remove_server`（写后失败必须能运行期摘除本次 attempt 新挂的 server；无摘除需求
   请传 no-op），缺任一即 `PluginInstallError`；enable 阶段异常统一为 `PluginInstallError`（此前可能原样抛
@@ -1155,10 +1166,10 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   复用（等同重新引入本 bug）——文档明示，轮换凭据必须走 provider（callable）。
 - **异常语义按方法 / 路径不同（与上游版本相关）**：`get_connection_headers` 在每次 `connect()` 起点求值——
   首连异常原样冒出；自动重连循环内仅**传输族**异常被规整（见上），其余（编程错误）逃出。
-  `get_connection_auth` 在上游 Engine.IO 建链处理器内求值、异常**不经过 SDK**：锁定版本 python-engineio
-  4.12.3 下处理器异常被吞，表现为约 1 秒后通用 socketio `ConnectionError`；engineio ≥ 4.14 包装重抛为
-  `ConnectionError('Connect handler failed')`（升级另案 **#318**）。两种形态都只废掉当次尝试，下一次重试
-  重新求值。依赖不升级。
+  `get_connection_auth` 在上游 Engine.IO 建链处理器内求值、异常**不经过 SDK**：更旧上游（python-engineio
+  4.12.x）下处理器异常被吞，表现为约 1 秒后通用 socketio `ConnectionError`；当前依赖下限（engineio>=4.14 /
+  python-socketio>=5.17）包装重抛为 `ConnectionError('Connect handler failed: ...')`（#316 本身不含依赖升级；
+  升级由 **#318** 同批完成）。两种形态都只废掉当次尝试，下一次重试重新求值。
 - **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
   强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
   补「瞬时 provider 失败自愈」「headers 传输异常自愈」用例（失败注入已消费、headers 多次求值，且服务端

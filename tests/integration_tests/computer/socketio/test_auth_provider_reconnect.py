@@ -158,16 +158,20 @@ async def test_auth_provider_transient_failure_self_heals(auth_server: _AuthReco
 
     首连成功（Token A）；断网后首个重连握手的 provider 求值抛异常 → 该次握手不产生 CONNECT
     （服务端无记录）→ socketio 有界重试（``reconnection_attempts``）→ 下一次求值返回 Token B
-    → 自愈。已知上游缺陷（provider 异常被吞、错误信息为空，跟踪 #201）不改变本路径的可观测
-    结果：服务端 auth 终值正确、provider 调用序恰为 3 次（首连 + 失败尝试 + 自愈尝试）。
+    → 自愈。v0.5.2 起依赖下限（engineio>=4.14 / python-socketio>=5.17）使该异常以
+    ``ConnectionError('Connect handler failed: ...')`` 可见（仍属 socketio ``ConnectionError``；
+    更旧上游会吞掉异常且消息为空，见 #201）。可见性不改变本路径的可观测结果：服务端 auth 终值正确、
+    provider 调用序恰为 3 次（首连 + 失败尝试 + 自愈尝试）。
 
     Acceptance criterion 5 on the real wire: a transient provider failure fails that handshake
     and self-heals via socketio's bounded retry. First connect succeeds (Token A); after the
     network drop the first reconnect handshake raises in the provider → no CONNECT reaches the
     server → the bounded retry (``reconnection_attempts``) re-evaluates and connects with Token B.
-    The known upstream defects (swallowed provider exceptions, empty error message — tracked in
-    #201) do not change the observable outcome: the server's auth record ends correct and the
-    provider is called exactly 3 times (first connect + failed attempt + self-healed attempt).
+    Since v0.5.2 the declared floors (engineio>=4.14 / python-socketio>=5.17) surface the error as
+    ``ConnectionError('Connect handler failed: ...')`` (still a socketio ``ConnectionError``);
+    the older upstream swallows it with an empty message (#201). Visibility does not change the
+    observable outcome: the server's auth record ends correct and the provider is called exactly
+    3 times (first connect + failed attempt + self-healed attempt).
     """
     provider_calls: list[int] = []
 

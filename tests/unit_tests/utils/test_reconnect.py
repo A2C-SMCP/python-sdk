@@ -437,7 +437,7 @@ def test_in_reconnect_loop_reconnecting_clients_fallback_before_task_assignment(
     client = _Client()
     other = _Client()
     try:
-        # 正对照：本客户端在列表中（赋值前的真实上游状态，5.13/5.14.3/5.17 均如此）⇒ 判为循环内
+        # 正对照：本客户端在列表中（赋值前的真实上游状态，5.13–5.19 均如此）⇒ 判为循环内
         base_client.reconnecting_clients.append(client)
         assert in_reconnect_loop(client) is True
 
