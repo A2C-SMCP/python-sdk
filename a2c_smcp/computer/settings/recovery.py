@@ -220,19 +220,20 @@ def sanitize_marketplace_name(name: str) -> str:
     保留 path），而账本键/市场名是**单个不可信值**，path 段里的 ``alice:PW@example.com`` 会照原样回显
     （#261 的口径）。名字走段漏斗，散文（``reason``）才走散文脱敏。
 
-    #313：字面判据（``@`` / ``?`` / ``#``）看不到 **percent-encoded** 与 **NFKC 全角**形态，故在漏斗前
-    再判 ``percent-decode → NFKC`` 解码链（复用 :func:`_decode_chain` / :func:`_has_userinfo_shape`，
-    与 :func:`sanitize_source_path` 同源）：任一形态呈 userinfo 即整值占位。**字面 userinfo URL 例外**——
-    其下游 :func:`~a2c_smcp.utils.git_url.diagnostic_url_for_display` 会剥 userinfo、保留 host/path
-    （且 path 带 ``%`` 即 fail-closed），整值占位反而丢失可定位性。
+    #313：字面判据（``@`` / ``?`` / ``#``）看不到 **percent-encoded** 与 **NFKC 全角**形态。先走既有
+    漏斗（URL 漏斗剥字面 userinfo / 丢弃 query+fragment、段漏斗遮 path 段凭据），**再对漏斗输出**判
+    ``percent-decode → NFKC`` 解码链（复用 :func:`_decode_chain` / :func:`_has_userinfo_shape`，与
+    :func:`sanitize_source_path` 同源）：任一形态仍呈 userinfo 即整值占位。判在漏斗**之后**是关键——
+    URL 漏斗只判 path，host/authority 里的 percent 残留（``https://alice%3Apw%40host/repo``）只有
+    对输出再判才现形；而 query/fragment 里的字面 ``@`` 会误导「原文是字面 userinfo」的豁免判据。
 
     刻意**不**改 ``utils.git_url`` 的 ``_UNSAFE_CHAR_CATEGORIES``：那是全仓展示面的转义器，口径已冻结
     （「Cf 与 rust 口径一致不处理」指 ``escape_unsafe_chars``），本函数只服务 settings 诊断面。
     """
-    literal_url = "://" in name and _has_userinfo_shape(name, strip_windows_prefixes=False)
-    if not literal_url and _decode_chain_has_userinfo(name):
+    shown = scrub_diagnostic_chars(redact_ledger_key(name))
+    if _decode_chain_has_userinfo(shown):
         return REDACTED_GIT_SOURCE
-    return scrub_diagnostic_chars(redact_ledger_key(name))
+    return shown
 
 
 def sanitize_marketplace_text(text: str) -> str:
@@ -322,45 +323,69 @@ def _has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bo
     return text.rfind("@") > colon >= 0
 
 
-def _decode_chain_has_userinfo(text: str) -> bool:
+def _decode_chain_has_userinfo(text: str, *, strip_windows_prefixes: bool = False) -> bool:
     """
     原文与每个 ``percent-decode → NFKC`` 形态是否无法排除 userinfo（#313）/
     Whether any decode-chain form cannot rule out userinfo.
 
-    与 :func:`_has_userinfo_shape` 同源（同一解码链 / 轮数上界），名字与散文 token 均**不剥** Windows
-    盘符前缀（见该函数 #313 说明）。展示面判据不得可抛——:func:`_decode_chain` 的 ``unquote`` /
-    ``unicodedata.normalize`` 对孤立代理项与非法 percent 实测不抛，仍以 fail-closed 兜底。
+    与 :func:`_has_userinfo_shape` 同源（同一解码链 / 轮数上界）。名字与散文 token 默认**不剥** Windows
+    盘符前缀（见该函数 #313 说明）；路径值（``source_path`` / reason 里的 drive 路径 token）传
+    ``strip_windows_prefixes=True`` 以保留可读性。展示面判据不得可抛——:func:`_decode_chain` 的
+    ``unquote`` / ``unicodedata.normalize`` 对孤立代理项与非法 percent 实测不抛，仍以 fail-closed 兜底。
     """
     try:
-        return any(_has_userinfo_shape(form, strip_windows_prefixes=False) for form in _decode_chain(text))
+        return any(
+            _has_userinfo_shape(form, strip_windows_prefixes=strip_windows_prefixes) for form in _decode_chain(text)
+        )
     except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
-        return True
+        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
 
 
 _WHITESPACE_SPLIT_RE = re.compile(r"(\s+)")
+# 引号包裹的 repr 值（reason 内嵌的 ``{value!r}``）；token 已按空白切开，故只处理首尾配对引号。
+_QUOTED_TOKEN_RE = re.compile(r"^(?P<quote>['\"])(?P<body>.*)(?P=quote)$", re.DOTALL)
+# drive 路径 token：盘符前缀 + **首个 @ 之前**出现分隔符（`C:repos/alice@corp/x`）。
+# 单字母用户名形态（`x:pw@host`，无分隔符）不算——仍走凭据漏斗。
+_DRIVE_PATH_TOKEN_RE = re.compile(r"^[A-Za-z]:[^@]*[\\/]")
+
+
+def _sanitize_reason_token(token: str) -> str:
+    """
+    reason 的单个空白 token → 展示值（#313）/ Display-safe single reason token.
+
+    1. **drive 路径 token**（引号可选）→ 剥引号后走 :func:`sanitize_source_path`（decode-chain 判据
+       剥盘符 + 路径轴）：``'C:repos/alice@corp/x'`` 保持可读（架构师点名的 Windows 负对照），
+       带凭据的路径仍整值占位。不这么做，散文漏斗的 scp-like 规则会把盘符冒号当 userinfo 整 token 吞掉。
+    2. 其余 → 散文漏斗 :func:`sanitize_marketplace_text`（去字面 userinfo / 清 Cf/Cc），再对**漏斗输出**
+       判 decode-chain：命中即整 token 占位。顺序不可交换——字面 userinfo URL 会被散文漏斗剥成可读
+       host/path；直接对原文判会把可读 URL 整 token 占位，又挡不住 path 段携带的凭据。
+    """
+    match = _QUOTED_TOKEN_RE.match(token)
+    body = match.group("body") if match is not None else token
+    if _DRIVE_PATH_TOKEN_RE.match(body):
+        safe = sanitize_source_path(body)
+        return f"{match.group('quote')}{safe}{match.group('quote')}" if match is not None else safe
+    shown = sanitize_marketplace_text(token)
+    return REDACTED_GIT_SOURCE if _decode_chain_has_userinfo(shown) else shown
 
 
 def sanitize_settings_reason(reason: str) -> str:
     """
     settings 校验 ``reason`` 的诊断展示值（#313）/ Display-safe settings validation reason.
 
-    **先**走散文漏斗 :func:`sanitize_marketplace_text`（与 rust 同语义：去 git URL userinfo、清 Cf/Cc），
-    **再**逐空白 token 复用名字轴的 decode-chain 判据 :func:`_decode_chain_has_userinfo`。顺序不可交换：
-    散文漏斗会剥掉字面 userinfo、保留 path——直接对原文判 userinfo 会把「可读的 URL」整 token 占位，
-    又挡不住 path 段携带的凭据（字面 / 编码均可能）。
-
-    只把命中的 **token** 替换为 :data:`REDACTED_GIT_SOURCE`，位置 / 字段 / 文案上下文保留；分隔符
+    逐空白 token 经 :func:`_sanitize_reason_token`（散文漏斗 + 名字轴同源 decode-chain 判据；
+    drive 路径 token 走路径轴以保可读）。只替换命中的 token，位置 / 字段 / 文案上下文保留；分隔符
     原样保留（``re.split`` 捕获组），故多空格不会被折叠。
 
     已知边界（与既有散文口径一致，另案）：被空白劈开的 userinfo（``alice:my pw@corp``）不在覆盖范围；
     解码轮数上界同 :data:`~a2c_smcp.utils.git_url._MAX_CREDENTIAL_DECODE_ROUNDS`。
     """
-    shown = sanitize_marketplace_text(reason)
-    parts = _WHITESPACE_SPLIT_RE.split(shown)
+    parts = _WHITESPACE_SPLIT_RE.split(reason)
     for index, token in enumerate(parts):
-        if token and not token.isspace() and _decode_chain_has_userinfo(token):
-            parts[index] = REDACTED_GIT_SOURCE
-    return "".join(parts)
+        if token and not token.isspace():
+            parts[index] = _sanitize_reason_token(token)
+    # 分隔符本身也要过诊断面清洗：换行 / 制表符（Cc）→ 空格，Cf 族 → 空格；普通空格保留（多空格不折叠）。
+    return scrub_diagnostic_chars("".join(parts))
 
 
 def sanitize_source_path(path: str) -> str:
@@ -391,7 +416,7 @@ def sanitize_source_path(path: str) -> str:
     device = _WINDOWS_DEVICE_PREFIX_RE.match(path)
     prefix = device.group(0) if device else ""
     body = path[len(prefix):]
-    if any(_has_userinfo_shape(form) for form in _decode_chain(body)):
+    if _decode_chain_has_userinfo(body, strip_windows_prefixes=True):
         return REDACTED_GIT_SOURCE
     return prefix + sanitize_path_for_diagnostics(scrub_diagnostic_chars(body))
 

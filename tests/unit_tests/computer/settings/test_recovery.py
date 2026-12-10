@@ -988,6 +988,10 @@ def test_sanitize_marketplace_text_keeps_prose_shape() -> None:
         ("https://host/team/alice%3Apw%40example.com/repo.git", "pw"),
         # 整个 scheme 被 percent 编码
         ("https%3A%2F%2Falice%3Apw%40host%2Frepo", "pw"),
+        # query/fragment 里的字面 @ 不得让「字面 userinfo URL」判断跳过输出侧 decode-chain 判据（复审 🔴）
+        ("https://alice%3Apw%40host/repo?x=a@b", "pw"),
+        # 字面 userinfo 被 URL 漏斗剥掉后，编码 authority 仍须被输出侧判据挡住（复审 🔴）
+        ("https://bob:t0ken@alice%3Apw%40host/repo", "t0ken"),
     ],
 )
 def test_marketplace_name_fails_closed_on_encoded_userinfo_shape(dirty: str, secret: str) -> None:
@@ -1076,6 +1080,8 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
         ("malformed: https://host/alice:pw@internal/repo", ("pw@",), "malformed"),
         # F1：编码 authority + path 编码凭据
         ("malformed: https://bob:t0ken@example.com/alice%3Apw%40internal", ("t0ken", "alice%3A"), "malformed"),
+        # F1：query 里的字面 @ + 编码 authority（复审 🔴 的 reason 轴同族）
+        ("malformed: https://alice%3Apw%40host/repo?x=a@b", ("alice%3A", "pw%40"), "malformed"),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1087,6 +1093,32 @@ def test_sanitize_settings_reason_fails_closed_per_token(
     for secret in secrets:
         assert secret not in out, f"未遮蔽 {secret!r}: {out}"
     assert context in out  # 诊断上下文（文案/字段）保留
+    assert "<redacted-git-source>" in out
+
+
+def test_sanitize_settings_reason_redacts_every_dirty_token() -> None:
+    """逐 token 全部替换（杀「命中首个即 break / 只替换首个」变异，复审 🟡3）。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason("bad 'alice%3Apw%40a' and 'bob%3At0ken%40b' end")
+    assert out == "bad <redacted-git-source> and <redacted-git-source> end"
+
+
+@pytest.mark.parametrize("path", ["C:repos/alice@corp/x", "C:repos\\alice@corp\\x"])
+def test_sanitize_settings_reason_keeps_drive_path_readable(path: str) -> None:
+    """#313 复审 🟡2：drive 路径（含 ``@`` 的干净段）保持可读——散文 scp-like 规则不得整 token 吞掉。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    reason = f"invalid path: Windows path must be drive-absolute: {path!r}"
+    assert sanitize_settings_reason(reason) == reason
+
+
+def test_sanitize_settings_reason_redacts_credential_drive_path() -> None:
+    """drive 路径 token 走路径轴 fail-closed：路径段里的编码凭据仍整值占位。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason("invalid path: Windows path must be drive-absolute: 'C:repos/alice%3Apw%40host/x'")
+    assert "alice%3A" not in out and "pw%40" not in out
     assert "<redacted-git-source>" in out
 
 
