@@ -86,6 +86,7 @@ from a2c_smcp.computer.skills.staging import DEFAULT_GIT_TIMEOUT, stage_marketpl
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
 from a2c_smcp.utils.git_url import (
     _MAX_CREDENTIAL_DECODE_ROUNDS,
+    _SCP_LIKE_RE,
     REDACTED_GIT_SOURCE,
     redact_git_urls_in_text,
     sanitize_path_for_diagnostics,
@@ -384,13 +385,23 @@ def _windows_path_value_token(token: str) -> tuple[str, str | None] | None:
     return (raw, quote) if any(sep in head for sep in ("/", "\\")) else None
 
 
+def _has_scp_like_source(text: str) -> bool:
+    """
+    文本**某个路径段**是否呈 scp-like 源（``user@host:path``，含 user 位 PAT）/ scp-like segment.
+
+    用 :data:`~a2c_smcp.utils.git_url._SCP_LIKE_RE` 的严格形态（user / host 字符类不含分隔符），
+    避免把 ``C:\\Users\\alice@corp\\out.txt:stream`` 这类路径段 + NTFS ADS 误当凭据。
+    """
+    return any(_SCP_LIKE_RE.match(segment) for segment in re.split(r"[/\\]", text))
+
+
 def _sanitize_windows_path_value(raw: str) -> str:
     """
-    Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态判，user 位 PAT
-    不得因盘符前缀蒙混），再走 :func:`sanitize_source_path`（decode-chain userinfo fail-closed + 路径轴）。
+    Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态、逐路径段判，user 位
+    PAT 不得因盘符前缀蒙混），再走 :func:`sanitize_source_path`（decode-chain userinfo fail-closed + 路径轴）。
     """
     stripped = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", raw))
-    if _decode_chain_any(stripped, lambda form: redact_git_urls_in_text(form) != form):
+    if _decode_chain_any(stripped, _has_scp_like_source):
         return REDACTED_GIT_SOURCE
     return sanitize_source_path(raw)
 
@@ -401,8 +412,11 @@ def _shown_has_userinfo(shown: str) -> bool:
 
     URL token 拆成 **authority** 与 **path/rest** 分别判：:func:`_has_userinfo_shape` 会把 scheme 冒号
     当 userinfo 冒号——整条判会把 ``file:///home/alice@corp/repo.git`` / ``.../repo@2.git`` 这类
-    「path 里的普通 ``@``」误占位（散文漏斗自身约定保留它们）；拆开后 path 侧仍用整段
-    :func:`_decode_chain_has_userinfo`，跨段的 ``alice:pw/x@example.com`` 不会漏。
+    「path 里的普通 ``@``」误占位（散文漏斗自身约定保留它们）。
+
+    跨段 userinfo 单独补判：authority **无字面** ``:``（排除端口）但解码后新增冒号、且 rest 解码后含
+    ``@``——``https://alice%3Ahunter2/x@example.com`` 的 ``alice:hunter2`` 无法排除（46e13d9 整段判
+    会占位，拆分后若不复核即回归）。
     """
     if "://" not in shown:
         return _decode_chain_has_userinfo(shown)
@@ -413,7 +427,11 @@ def _shown_has_userinfo(shown: str) -> bool:
         if 0 <= pos < cut:
             cut = pos
     authority, rest = remainder[:cut], remainder[cut:]
-    return _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest)
+    if _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest):
+        return True
+    if ":" not in authority and _decode_chain_any(authority, lambda form: ":" in form):
+        return _decode_chain_any(rest, lambda form: "@" in form)
+    return False
 
 
 def _sanitize_reason_token(token: str) -> str:
