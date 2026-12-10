@@ -1103,12 +1103,13 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   普通 `@`（`file:///home/alice@corp/repo.git`）与 Windows drive/device 路径值
   （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）保持可读，路径内凭据 / scp-like 与同段 ADS
   歧义形态 fail-closed。
-- **边界**：reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host`
-  会按路径逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。共享原语
-  `sanitize_path_for_diagnostics` 的字面 marker 早退未改（另案，tracking 待架构师编号）；reason 轴
-  authority 内**仅**编码 `@`（username-only、无 `:`）的形态不判 userinfo（另案，tracking 待架构师编号；
-  名字轴对 URL 形态整体 fail-closed）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无
-  decode-chain），展示差异随镜像单对齐。
+- **边界（跟踪单 [`#329`](https://github.com/A2C-SMCP/python-sdk/issues/329)）**：
+  1. 共享原语 `sanitize_path_for_diagnostics` 的字面 marker 早退未改（其他调用方的三类边界保留）；
+  2. reason 轴 authority 内**仅**编码 `@`（username-only、无 `:`）的形态不判 userinfo（名字轴对 URL
+     形态整体 fail-closed）；
+  3. reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径
+     逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。
+  python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 
