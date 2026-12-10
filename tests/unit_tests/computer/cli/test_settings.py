@@ -582,3 +582,47 @@ def test_settings_commands_redact_enabled_plugins_credentials(
     if command == "show":
         # stdout 是忠实展示：非法键已被校验丢弃，只剩空对象。
         assert json.loads(captured.out) == {"enabledPlugins": {}}
+
+
+# ── #313：真实 stderr sink 的编码形态负向对照 ────────────────────────────────
+@pytest.mark.parametrize("command", ["show", "get"])
+def test_settings_commands_redact_encoded_enabled_plugins_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str,
+) -> None:
+    """percent-encoded / NFKC 全角非法键：展示行整值占位，干净负对照仍可读。"""
+    home, env = _home(tmp_path), _env(tmp_path)
+    _write_user_settings(env, {"enabledPlugins": {"alice%3Apw%40mp": True, "Bad_Name@mp": True}})
+    capsys.readouterr()
+
+    if command == "show":
+        assert settings_cmd.settings_show(home, env, scope="user", json_output=True) == 0
+    else:
+        assert settings_cmd.settings_get(home, env, "strictKnownMarketplaces", scope="user", json_output=True) == 1
+    err = _no_ws(capsys.readouterr().err)
+
+    assert "alice%3A" not in err and "pw%40" not in err
+    assert "enabledPlugins.<redacted-git-source>" in err
+    assert "enabledPlugins.Bad_Name@mp" in err
+
+
+@pytest.mark.parametrize("command", ["show", "get"])
+def test_settings_commands_redact_encoded_read_roots_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str,
+) -> None:
+    """#313：``readRoots[i]`` 的 reason（位置保留）不再回显 percent / NFKC userinfo。"""
+    home, env = _home(tmp_path), _env(tmp_path)
+    _write_user_settings(
+        env,
+        {"readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ", str(tmp_path / "ok")]},
+    )
+    capsys.readouterr()
+
+    if command == "show":
+        assert settings_cmd.settings_show(home, env, scope="user", json_output=True) == 0
+    else:
+        settings_cmd.settings_get(home, env, "readRoots", scope="user", json_output=True)
+    err = _no_ws(capsys.readouterr().err)
+
+    assert "alice%3A" not in err and "pw%40" not in err and "ｐｗ＠" not in err
+    assert "readRoots[0]" in err and "readRoots[1]" in err
+    assert "<redacted-git-source>" in err

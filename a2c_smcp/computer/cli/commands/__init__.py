@@ -259,7 +259,11 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
     """
     # 函数内 lazy import 沿用本模块既有范式（见 :func:`resolved_settings_with_errors`）：settings.recovery
     # 拉 mcp_clients.model / skills 等重依赖，不该让每个 import ``cli.commands`` 的命令模块都付这份成本。
-    from a2c_smcp.computer.settings.recovery import sanitize_prefixed_name_field, sanitized_marketplace_error
+    from a2c_smcp.computer.settings.recovery import (
+        sanitize_prefixed_name_field,
+        sanitize_settings_reason,
+        sanitized_marketplace_error,
+    )
     from a2c_smcp.computer.settings.schema import FIELD_ENABLED_PLUGINS
 
     lines: list[str] = []
@@ -269,6 +273,9 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
         # #304 item 1：``enabledPlugins`` 的 map key 是手编不可信值（可含 userinfo 形态凭据），
         # **整值**当单一名字过既有名字漏斗——不拆分、不「含 `:` 即遮」；干净非法键仍逐字可读。
         field = sanitize_prefixed_name_field(field, prefixes=(FIELD_ENABLED_PLUGINS,))
+        # #313：marketplace 的 reason 已在 ``sanitized_marketplace_error`` 过同一函数；非 marketplace
+        # reason（如 ``readRoots[i]`` 的 ``invalid path``）在此补上，覆盖 settings show/get 与 boot 审批门。
+        reason = sanitize_settings_reason(reason)
         lines.append(f"⚠ settings.json[{e.scope.value}]: {field} — {reason}")
     return lines
 

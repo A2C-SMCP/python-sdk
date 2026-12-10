@@ -220,9 +220,18 @@ def sanitize_marketplace_name(name: str) -> str:
     保留 path），而账本键/市场名是**单个不可信值**，path 段里的 ``alice:PW@example.com`` 会照原样回显
     （#261 的口径）。名字走段漏斗，散文（``reason``）才走散文脱敏。
 
+    #313：字面判据（``@`` / ``?`` / ``#``）看不到 **percent-encoded** 与 **NFKC 全角**形态，故在漏斗前
+    再判 ``percent-decode → NFKC`` 解码链（复用 :func:`_decode_chain` / :func:`_has_userinfo_shape`，
+    与 :func:`sanitize_source_path` 同源）：任一形态呈 userinfo 即整值占位。**字面 userinfo URL 例外**——
+    其下游 :func:`~a2c_smcp.utils.git_url.diagnostic_url_for_display` 会剥 userinfo、保留 host/path
+    （且 path 带 ``%`` 即 fail-closed），整值占位反而丢失可定位性。
+
     刻意**不**改 ``utils.git_url`` 的 ``_UNSAFE_CHAR_CATEGORIES``：那是全仓展示面的转义器，口径已冻结
     （「Cf 与 rust 口径一致不处理」指 ``escape_unsafe_chars``），本函数只服务 settings 诊断面。
     """
+    literal_url = "://" in name and _has_userinfo_shape(name, strip_windows_prefixes=False)
+    if not literal_url and _decode_chain_has_userinfo(name):
+        return REDACTED_GIT_SOURCE
     return scrub_diagnostic_chars(redact_ledger_key(name))
 
 
@@ -285,7 +294,7 @@ def _decode_chain(text: str) -> list[str]:
     return forms
 
 
-def _has_userinfo_shape(text: str) -> bool:
+def _has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bool:
     """
     文本是否**无法排除** ``user:secret@host``（#293 的 fail-closed 判据）/ Cannot rule out userinfo.
 
@@ -295,17 +304,63 @@ def _has_userinfo_shape(text: str) -> bool:
       只看首个会漏（复审 2🔴）。
     - 用**整条文本**而非逐段：凭据里的字面 ``\\`` / ``/``（``alice:pw/x@example.com``）会把一个 userinfo
       拆成两段，逐段判定同样会漏（复审 3🟡）。
-    - 剥盘符 / 设备前缀：``C:\\repos\\alice@corp\\x``、``C:repos\\alice@corp\\x``（drive-relative）、
-      ``\\\\?\\C:\\repos\\...`` / ``\\\\.\\C:\\repos\\...`` 里的 ``:`` 是盘符，不是 userinfo 分隔符；
-      不剥会误遮 Windows 路径（架构师点名的负对照）。
+    - 剥盘符 / 设备前缀（``strip_windows_prefixes=True``，**路径轴专用**）：``C:\\repos\\alice@corp\\x``、
+      ``C:repos\\alice@corp\\x``（drive-relative）、``\\\\?\\C:\\repos\\...`` / ``\\\\.\\C:\\repos\\...``
+      里的 ``:`` 是盘符，不是 userinfo 分隔符；不剥会误遮 Windows 路径（架构师点名的负对照）。
+
+    #313：名字 / 散文 token 不是文件系统路径，须传 ``strip_windows_prefixes=False``——否则
+    ``x:pw@host`` 的**单字母用户名**会被当成盘符剥掉（``x:`` → ``pw@host`` 无 ``:``）而漏判。
+    代价是 ``C:\\repos\\alice@corp`` 这类路径形名字会 fail-closed（名字本应是 kebab，接受）。
 
     刻意**不用** :func:`~a2c_smcp.utils.git_url.credential_like_text`：该谓词对任意 ``@`` / ``:`` / 残留 ``%``
     都返回 ``True``（``alice@corp``、``100%25done``、``repo@2.git`` 全命中），直接套用会把「普通路径」整条
     遮蔽，打翻负对照。本判据只回答「能不能排除 userinfo」，更窄但可证明。
     """
-    stripped = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", text))
-    colon = stripped.find(":")
-    return stripped.rfind("@") > colon >= 0
+    if strip_windows_prefixes:
+        text = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", text))
+    colon = text.find(":")
+    return text.rfind("@") > colon >= 0
+
+
+def _decode_chain_has_userinfo(text: str) -> bool:
+    """
+    原文与每个 ``percent-decode → NFKC`` 形态是否无法排除 userinfo（#313）/
+    Whether any decode-chain form cannot rule out userinfo.
+
+    与 :func:`_has_userinfo_shape` 同源（同一解码链 / 轮数上界），名字与散文 token 均**不剥** Windows
+    盘符前缀（见该函数 #313 说明）。展示面判据不得可抛——:func:`_decode_chain` 的 ``unquote`` /
+    ``unicodedata.normalize`` 对孤立代理项与非法 percent 实测不抛，仍以 fail-closed 兜底。
+    """
+    try:
+        return any(_has_userinfo_shape(form, strip_windows_prefixes=False) for form in _decode_chain(text))
+    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
+        return True
+
+
+_WHITESPACE_SPLIT_RE = re.compile(r"(\s+)")
+
+
+def sanitize_settings_reason(reason: str) -> str:
+    """
+    settings 校验 ``reason`` 的诊断展示值（#313）/ Display-safe settings validation reason.
+
+    **先**走散文漏斗 :func:`sanitize_marketplace_text`（与 rust 同语义：去 git URL userinfo、清 Cf/Cc），
+    **再**逐空白 token 复用名字轴的 decode-chain 判据 :func:`_decode_chain_has_userinfo`。顺序不可交换：
+    散文漏斗会剥掉字面 userinfo、保留 path——直接对原文判 userinfo 会把「可读的 URL」整 token 占位，
+    又挡不住 path 段携带的凭据（字面 / 编码均可能）。
+
+    只把命中的 **token** 替换为 :data:`REDACTED_GIT_SOURCE`，位置 / 字段 / 文案上下文保留；分隔符
+    原样保留（``re.split`` 捕获组），故多空格不会被折叠。
+
+    已知边界（与既有散文口径一致，另案）：被空白劈开的 userinfo（``alice:my pw@corp``）不在覆盖范围；
+    解码轮数上界同 :data:`~a2c_smcp.utils.git_url._MAX_CREDENTIAL_DECODE_ROUNDS`。
+    """
+    shown = sanitize_marketplace_text(reason)
+    parts = _WHITESPACE_SPLIT_RE.split(shown)
+    for index, token in enumerate(parts):
+        if token and not token.isspace() and _decode_chain_has_userinfo(token):
+            parts[index] = REDACTED_GIT_SOURCE
+    return "".join(parts)
 
 
 def sanitize_source_path(path: str) -> str:
@@ -363,7 +418,9 @@ def sanitized_marketplace_error(error: SettingsValidationError) -> MarketplaceDe
     else:
         # 无法剥离前缀（整字段错误）→ 整段脱敏（fail-safe，与 rust 同）。
         field = sanitize_marketplace_text(error.field)
-    reason = sanitize_marketplace_text(error.reason)
+    # #313：reason 与名字轴共用 decode-chain 判据（先散文漏斗再逐 token 判），覆盖 report / DEBUG
+    # 第二 sink；现网 marketplace reason 全静态，输出不变。
+    reason = sanitize_settings_reason(error.reason)
     return MarketplaceDeclarationError(
         scope=error.scope,
         marketplace=declaration_marketplace(field, reason),

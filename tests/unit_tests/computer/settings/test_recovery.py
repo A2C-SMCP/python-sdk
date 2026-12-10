@@ -969,6 +969,161 @@ def test_sanitize_marketplace_text_keeps_prose_shape() -> None:
     assert "t0ken" not in got and "bob" not in got
 
 
+# ── #313：名字漏斗编码形态 fail-closed ─────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("dirty", "secret"),
+    [
+        # percent-encoded（单层 / 双层 / 四层）
+        ("alice%3Apw%40mp", "pw"),
+        ("alice%253Apw%2540mp", "pw"),
+        ("alice%2525253Apw%25252540mp", "pw"),
+        # 首个 `@` 在 `:` 之前（只看首个 @ 会漏）
+        ("alice%40corp:pw%40example.com", "pw"),
+        # NFKC 全角 + 全角 percent（先 decode 再 NFKC）
+        ("ａｌｉｃｅ：ｐｗ＠ｍｐ", "ｐｗ"),
+        ("alice％３Apw％４０mp", "pw"),
+        # URL authority 编码 userinfo（path 轴判据看不到）
+        ("https://alice%3Apw%40host/repo", "pw"),
+        # URL path 段编码凭据
+        ("https://host/team/alice%3Apw%40example.com/repo.git", "pw"),
+        # 整个 scheme 被 percent 编码
+        ("https%3A%2F%2Falice%3Apw%40host%2Frepo", "pw"),
+    ],
+)
+def test_marketplace_name_fails_closed_on_encoded_userinfo_shape(dirty: str, secret: str) -> None:
+    """
+    #313：名字轴对 ``percent-decode → NFKC`` 解码链任一轮呈 userinfo 即整值占位。
+
+    每条向量的 ``secret`` 既是正对照（原串确实带它）也是负断言（输出不得含它）。任一退化
+    （只判原文 / 去 NFKC / 只看首个 @ / 被字面 marker 早退挡住）都会有对应向量转红。
+    """
+    assert secret in dirty  # 正对照
+    out = sanitize_marketplace_name(dirty)
+    assert out == "<redacted-git-source>"
+    assert secret not in out
+
+
+@pytest.mark.parametrize("dirty", ["x%3Apw%40host", "ｘ：ｐｗ＠ｈｏｓｔ"])
+def test_marketplace_name_fails_closed_on_single_letter_username(dirty: str) -> None:
+    """#313：判据不得把 ``x:pw@host`` 的 ``x:`` 当 Windows 盘符剥掉（单字母用户名同样 fail-closed）。"""
+    assert sanitize_marketplace_name(dirty) == "<redacted-git-source>"
+
+
+@pytest.mark.parametrize(
+    ("clean", "expected"),
+    [
+        ("100%25done", "100%25done"),
+        ("repo@2.git", "repo@2.git"),
+        ("alice@corp", "alice@corp"),
+        ("Bad_Name", "Bad_Name"),
+        ("acme", "acme"),
+        # query / fragment 丢弃、host/path 可读（既有 URL 漏斗口径）
+        ("https://example.com/repo.git?token=abc#frag", "https://example.com/repo.git"),
+        # 字面 userinfo URL 仍走 URL 漏斗：剥 userinfo、保留 host/path
+        (_SECRET_URL, "https://example.com/repo.git"),
+    ],
+)
+def test_marketplace_name_keeps_readable_negative_controls(clean: str, expected: str) -> None:
+    """#313 负对照（防过度遮蔽）：无 userinfo 形态/字面 userinfo URL 保持既有可读展示。"""
+    out = sanitize_marketplace_name(clean)
+    assert out == expected
+    assert "t0ken" not in out
+
+
+def test_marketplace_declaration_errors_redacts_encoded_name() -> None:
+    """#313：恢复报告（第二 sink）同样走名字轴，编码市场名在 ``marketplace``/``field`` 均占位。"""
+    got = marketplace_declaration_errors(
+        [
+            _verr("extraKnownMarketplaces.alice%3Apw%40mp.source.url", "malformed git url"),
+            _verr("extraKnownMarketplaces.acme.source", "missing or non-object 'source'"),
+        ]
+    )
+    first, second = got
+    assert first.marketplace == "<redacted-git-source>"
+    assert "alice%3A" not in first.field and "pw%40" not in first.field
+    assert second.marketplace == "acme"
+
+
+def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
+    """#313：恢复报告的 ``reason`` 也走 ``sanitize_settings_reason``（第二 sink，独立于 CLI 出口）。"""
+    (out,) = marketplace_declaration_errors(
+        [_verr("extraKnownMarketplaces.acme.source.url", "malformed git url: 'alice%3Apw%40host'")]
+    )
+    assert "alice%3A" not in out.reason and "pw%40" not in out.reason
+    assert "<redacted-git-source>" in out.reason
+
+
+# ── #313：reason 轴逐 token fail-closed（先散文漏斗再判 decode-chain）──────────
+@pytest.mark.parametrize(
+    ("reason", "secrets", "context"),
+    [
+        (
+            "invalid path: POSIX path must be absolute: 'alice:pw@host'",
+            ("alice:", "pw@"),
+            "invalid path",
+        ),
+        (
+            "invalid path: POSIX path must be absolute: 'alice%3Apw%40host'",
+            ("alice%3A", "pw%40"),
+            "invalid path",
+        ),
+        (
+            "invalid path: POSIX path must be absolute: 'ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ'",
+            ("ｐｗ＠",),
+            "invalid path",
+        ),
+        # F1：字面 userinfo URL 的 **path 段**凭据（散文漏斗去 userinfo 后仍会保留 path）
+        ("malformed: https://host/alice:pw@internal/repo", ("pw@",), "malformed"),
+        # F1：编码 authority + path 编码凭据
+        ("malformed: https://bob:t0ken@example.com/alice%3Apw%40internal", ("t0ken", "alice%3A"), "malformed"),
+    ],
+)
+def test_sanitize_settings_reason_fails_closed_per_token(
+    reason: str, secrets: tuple[str, ...], context: str,
+) -> None:
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason(reason)
+    for secret in secrets:
+        assert secret not in out, f"未遮蔽 {secret!r}: {out}"
+    assert context in out  # 诊断上下文（文案/字段）保留
+    assert "<redacted-git-source>" in out
+
+
+def test_sanitize_settings_reason_keeps_literal_userinfo_url_readable() -> None:
+    """字面 userinfo URL 先被散文漏斗剥成 host/path —— 不得再被 token 判据整段占位。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason("malformed git url: https://bob:t0ken@example.com/repo.git")
+    assert out == "malformed git url: https://example.com/repo.git"
+    assert "t0ken" not in out
+
+
+def test_sanitize_settings_reason_preserves_separators() -> None:
+    """双空格等分隔符原样保留（杀 ``split() + " ".join()`` 变异）。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    out = sanitize_settings_reason("readRoots[0]  —  invalid path")
+    assert out == "readRoots[0]  —  invalid path"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "expected bool, got str",
+        "entry must be '<plugin>@<marketplace>' (strict kebab)",
+        "invalid path: POSIX path must be absolute: '/tmp/alice@corp/x'",
+        "100%25done",
+        "repo@2.git",
+    ],
+)
+def test_sanitize_settings_reason_negative_controls(reason: str) -> None:
+    """干净 reason（含 ``alice@corp`` / 编码 percent 但无 userinfo 关系）逐字保留。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    assert sanitize_settings_reason(reason) == reason
+
+
 def test_declaration_marketplace_keeps_whole_rest_for_name_errors() -> None:
     """
     名称型错误：``<name>`` 之后没有子字段，**整个剩余段**就是名字——不能按后缀启发式切。
