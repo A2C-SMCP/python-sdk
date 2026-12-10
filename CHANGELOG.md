@@ -1096,10 +1096,38 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   异常侧只留 `strerror`（非 `OSError` 走 `exception_text`），与 `<file>` reason 同源，且转换自身不可抛。
 - **`_inject_inputs_collision_safe` 的 id / env 名过名字漏斗**：input-id 坍缩行不再回显 `alice:pw@mp` 这类
   userinfo 形态 id（干净 id 仍可读）。
-- **边界（另单 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)，v0.5.2）**：`format_settings_errors`
-  对其它字段的 reason 仍原值透传（如 `readRoots[i]` 回显 `invalid path: ... 'alice:pw@mp'`；`<file>` 已由本单收口）；名字轴（`sanitize_marketplace_name`）只判**字面** `@`/`?`/`#`，
-  **percent-encoded**（`alice%3Apw%40mp`）与 **NFKC 全角**（`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态仍逐字回显。
-  与 rust 的展示差异同随该单对齐。
+- **后续收口（[`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)，v0.5.2）**：`format_settings_errors`
+  其它字段的 reason（`readRoots[i]`）与名字轴 **percent-encoded**（`alice%3Apw%40mp`）/ **NFKC 全角**
+  （`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态已在该单统一 fail-closed（decode-chain）；`<file>` 仍由本单收口。
+
+### Fixed（#313 settings 展示面 reason 轴 + 名字漏斗编码形态）
+
+- **名字漏斗 decode-chain fail-closed（#313）**：判据下沉到主漏斗 `redact_ledger_key`——**先**走既有
+  段/URL 漏斗（URL 剥字面 userinfo / 丢 query+fragment，段漏斗遮 path 段凭据），**再对漏斗输出**跑
+  `percent-decode → NFKC` 解码链（`decode_chain_any` + `has_credential_shape` = userinfo **或** scp-like；
+  判据关闭 Windows 盘符剥离，避免吃掉 `x:pw@host` 的单字母用户名）：输出任一形态呈 userinfo / scp-like
+  即整值 `<redacted-git-source>`；轮数耗尽且终态仍有残留 `%`（>10 层编码）同样 fail-closed。
+  `alice%3Apw%40mp`、`alice：pw＠mp`、URL authority 编码残留（含 query 里字面 `@` 的干扰形态）、
+  encoded / 全角 scp-like（`glpat-xxx%40host%3Apath`）不再回显；`100%25done` / `repo@2.git` /
+  `alice@corp` 等负对照与字面 userinfo URL（host/path 可读）保持不变。marketplace list / staging 日志等
+  `redact_ledger_key` 直接消费者**共用**同一检查；plugin list 的 `<plugin>@<marketplace>` pid 走
+  `redact_plugin_id_for_display`（plugin 段 credential 判据 + market 段 `redact_ledger_key`），table 与
+  JSON 同口径。
+- **reason 轴单一出口（#313）**：`sanitize_settings_reason` 按引号感知 token 扫描（引号包裹的 repr 值
+  整体成一个 token，**空白劈开的 userinfo 可无损回收**），逐 token 先过散文漏斗、再对输出判同一
+  decode-chain 判据；接入 `format_settings_errors`（非 marketplace）与 `sanitized_marketplace_error`
+  （marketplace report / DEBUG）。只替换值 token，位置 / 字段 / 文案与分隔符保留。`readRoots[i]` 的
+  `invalid path: ... 'alice%3Apw%40host'`、`'alice:my pw@corp'` 与 URL path 段凭据不再上屏；URL path
+  普通 `@`（`file:///home/alice@corp/repo.git`）与 Windows drive/device 路径值
+  （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）保持可读，路径内凭据 / scp-like 与同段 ADS
+  歧义形态 fail-closed。
+- **边界（跟踪单 [`#329`](https://github.com/A2C-SMCP/python-sdk/issues/329)）**：
+  1. 共享原语 `sanitize_path_for_diagnostics` 的字面 marker 早退未改（其他调用方的三类边界保留）；
+  2. reason 轴 authority 内**仅**编码 `@`（username-only、无 `:`）的形态不判 userinfo（名字轴对 URL
+     形态整体 fail-closed）；
+  3. reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径
+     逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。
+  python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 

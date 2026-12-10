@@ -85,6 +85,7 @@ from a2c_smcp.computer.skills.marketplace_identity import (
     manifest_marketplace_name,
     read_manifest_marketplace_name,
     redact_ledger_key,
+    redact_plugin_id_for_display,
     registered_name_for_source,
 )
 from a2c_smcp.computer.skills.registry import SkillRegistry
@@ -101,7 +102,6 @@ from a2c_smcp.computer.skills.staging import (
     stage_marketplace_skills,
 )
 from a2c_smcp.utils.git_url import (
-    REDACTED_GIT_SOURCE,
     credential_like_text,
     diagnostic_url_for_display,
     known_git_source_for_display,
@@ -601,19 +601,8 @@ async def marketplace_add(
 
 
 def _redact_pid(pid: str) -> str:
-    """
-    plugin id 的展示值：只脱敏 ``<marketplace>`` 段，保留 ``<plugin>@`` 前缀 / Display-safe plugin id.
-
-    pid 形如 ``<plugin>@<marketplace>``；market 段就是账本键（可被手编成携带凭据的串）。整条 pid 交给
-    :func:`redact_ledger_key` 会因含 ``://`` 被判成 URL 而整串占位（丢 plugin 名），故按**第一个** ``@``
-    拆分（plugin 名是严格 kebab，不含 ``@``；market 段可能自带 ``@``，用 rpartition 会切错）后只脱敏 market 段。
-    """
-    plugin, sep, market = pid.partition("@")
-    if not sep:
-        return redact_ledger_key(pid)
-    # 机器写入路径两段均为严格 kebab；**手编**账本可把凭据样文本塞进 plugin 段 → 同样 fail-closed。
-    shown_plugin = REDACTED_GIT_SOURCE if credential_like_text(plugin) else plugin
-    return f"{shown_plugin}@{redact_ledger_key(market)}"
+    """兼容别名：实现已下沉到 :func:`~a2c_smcp.computer.skills.marketplace_identity.redact_plugin_id_for_display`。"""
+    return redact_plugin_id_for_display(pid)
 
 
 def marketplace_list(home: Path, env: Mapping[str, str] | None, *, json_output: bool = False) -> int:

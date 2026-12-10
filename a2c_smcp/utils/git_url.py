@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 # 无法安全呈现时的统一占位符（与 rust 逐字节一致）/ Placeholder literal shared with rust.
@@ -134,6 +134,98 @@ def credential_like_text(text: str) -> bool:
             break
         probe = decoded
     return "@" in probe or ":" in probe
+
+
+# ── 解码链凭据形态判据（#313 单一源：settings 名字 / 散文 token / reason / redact_ledger_key 共用）──
+# 与 :func:`credential_like_text` 的分工：后者是「URL 语境」的宽判据（任意 `@`/`:`/残留 `%` 即真），
+# 用于 :func:`diagnostic_url_for_display` 的 fail-closed 展示；本组判据回答更窄的问题——
+# 「能否排除 userinfo / 是否呈 scp-like」，供逐 token / 单个不可信名字使用（负对照不被误遮）。
+_WINDOWS_DEVICE_PREFIX_RE = re.compile(r"^\\\\[?.]\\")
+# 盘符**不要求后跟斜杠**：`C:repos\x`（drive-relative）与 `C:\repos\x` 都必须剥。
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+# scp-like 探测：`user@host:`，path 不参与判定（可空、可继续含分隔符）。
+_SCP_LIKE_DETECT_RE = re.compile(r"^[^\s/@\\:]+@[^\s/@\\:]+:")
+
+
+def decode_chain(text: str) -> list[str]:
+    """
+    原文 + 逐轮 ``percent-decode → NFKC`` 的中间形态（#293；与 #282 同一解码链口径）/
+    Raw text plus each percent-decode/NFKC iteration.
+
+    顺序是 **percent-decode → NFKC**（先解码再归一，全角 ``％３A`` 解码后才是 ``：``）。
+    轮数上界 :data:`_MAX_CREDENTIAL_DECODE_ROUNDS`（只保证终止）。
+    """
+    forms = [text]
+    current = text
+    for _ in range(_MAX_CREDENTIAL_DECODE_ROUNDS):
+        decoded = unicodedata.normalize("NFKC", unquote(current))
+        if decoded == current:  # 不动点：再迭代也不变
+            break
+        forms.append(decoded)
+        current = decoded
+    return forms
+
+
+def decode_chain_any(text: str, predicate: Callable[[str], bool]) -> bool:
+    """
+    原文与每个 ``percent-decode → NFKC`` 形态是否有一项满足 ``predicate``（#313）/
+    Whether any decode-chain form satisfies ``predicate``.
+
+    展示面判据不得可抛（意外 → fail-closed）。**轮数耗尽仍有残留 ``%``** → 无法排除更深层编码，
+    同样 fail-closed（覆盖 >10 层编码；``100%25done`` 这类不动点在 2 轮内停住，不受影响）。
+    """
+    try:
+        forms = decode_chain(text)
+        if any(predicate(form) for form in forms):
+            return True
+        return len(forms) > _MAX_CREDENTIAL_DECODE_ROUNDS and "%" in forms[-1]
+    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
+        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
+
+
+def has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bool:
+    """
+    文本是否**无法排除** ``user:secret@host``（#293 的 fail-closed 判据）/ Cannot rule out userinfo.
+
+    判据：剥掉 Windows 盘符前缀后，**最后一个** ``@`` 出现在**第一个** ``:`` 之后。
+
+    - 用 ``rfind("@")`` 而非 ``find``：``alice@corp:pw@example.com`` 的首个 ``@`` 在 ``:`` 之前，
+      只看首个会漏（复审 2🔴）。
+    - 用**整条文本**而非逐段：凭据里的字面 ``\\`` / ``/``（``alice:pw/x@example.com``）会把一个 userinfo
+      拆成两段，逐段判定同样会漏（复审 3🟡）。
+    - 剥盘符 / 设备前缀（``strip_windows_prefixes=True``，**路径轴专用**）：``C:\\repos\\alice@corp\\x``、
+      ``C:repos\\alice@corp\\x``（drive-relative）、``\\\\?\\C:\\repos\\...`` / ``\\\\.\\C:\\repos\\...``
+      里的 ``:`` 是盘符，不是 userinfo 分隔符；不剥会误遮 Windows 路径（架构师点名的负对照）。
+
+    #313：名字 / 散文 token 不是文件系统路径，须传 ``strip_windows_prefixes=False``——否则
+    ``x:pw@host`` 的**单字母用户名**会被当成盘符剥掉（``x:`` → ``pw@host`` 无 ``:``）而漏判。
+    """
+    if strip_windows_prefixes:
+        text = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", text))
+    colon = text.find(":")
+    return text.rfind("@") > colon >= 0
+
+
+def has_scp_like_source(text: str) -> bool:
+    """
+    文本的**任一路径段**是否呈 scp-like 源（``user@host:``，含 user 位 PAT）/ scp-like segment.
+
+    path 不参与判定（可空、可继续含分隔符），故 ``user@host:`` 与 ``user@host:/abs/path`` 都能命中；
+    段切保持线性（大 token 不 O(n²)）。ADS 形态 ``...\\alice@corp\\out.txt:stream`` 因 host 后是分隔符
+    而非 ``:`` 不命中；**同一段内**的 ``alice@corp:stream`` 与 scp-like 结构不可区分，fail-closed。
+    """
+    return any(_SCP_LIKE_DETECT_RE.match(segment) for segment in re.split(r"[/\\]", text))
+
+
+def has_credential_shape(text: str) -> bool:
+    """
+    文本是否呈凭据形态：userinfo（``user:secret@host``）**或** scp-like（``user@host:path``）（#313）/
+    Credential-shaped text: userinfo or scp-like.
+
+    名字 / 散文 token / ``redact_ledger_key`` 的单一判据入口；解码链由调用方
+    :func:`decode_chain_any` 提供（逐形态判 + 轮数耗尽 fail-closed）。
+    """
+    return has_userinfo_shape(text, strip_windows_prefixes=False) or has_scp_like_source(text)
 
 
 def diagnostic_url_for_display(raw: object) -> str:

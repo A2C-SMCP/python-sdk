@@ -102,6 +102,7 @@ from a2c_smcp.computer.settings.recovery import (
 )
 from a2c_smcp.computer.settings.schema import SettingsScope, SettingsValidationError
 from a2c_smcp.computer.skills.manifest import MCP_INPUTS_FILENAME, MCP_SERVERS_SUBDIR
+from a2c_smcp.computer.skills.marketplace_identity import redact_plugin_id_for_display
 from a2c_smcp.computer.skills.registry import SkillRegistry
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
 from a2c_smcp.utils.diagnostics import exception_text
@@ -621,7 +622,11 @@ def plugin_list(
         enabled = enabled_map.get(pid) is True  # 仅显式 true = 启用（缺省翻转，v0.3.0 §2.4）
         scopes = sorted({str(r.get("scope")) for r in records})
         deps = sorted({s for r in records for s in (r.get("mcpServers") or [])})
-        rows.append({"id": pid, "enabled": enabled, "scopes": scopes, "mcpServers": deps})
+        # #313：pid 来自可手编的 installed_plugins.json → 展示前过 `<plugin>@<marketplace>` 漏斗
+        # （plugin 段 credential 判据、market 段 redact_ledger_key）；table 与 JSON 共用本行。
+        rows.append(
+            {"id": redact_plugin_id_for_display(pid), "enabled": enabled, "scopes": scopes, "mcpServers": deps}
+        )
     rows.sort(key=lambda r: str(r["id"]))
 
     if json_output:

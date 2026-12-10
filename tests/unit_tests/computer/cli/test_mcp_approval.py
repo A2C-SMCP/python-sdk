@@ -1056,3 +1056,57 @@ async def test_input_id_collision_line_redacts_credentials(
     assert "alice:" not in out and "pw@mp" not in out
     assert "<redacted-git-source>" in out
     assert "alice_pw_mp" in out  # 干净 id 可读（负对照）
+
+
+# ── #313：boot 审批门 console sink 的编码形态负向对照 ─────────────────────────
+@pytest.mark.asyncio
+async def test_settings_error_lines_redact_encoded_readroots_and_plugin_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#313：boot 审批门的 settings 错误行不回显 percent / NFKC userinfo；上下文与干净键保留。
+
+    可达前提：``.tfrobot/mcp.json`` 有 ≥1 个 server（否则 ``run_mcp_approval`` 早退，不打印 settings 错误）。
+    """
+    import unittest.mock as _m
+
+    wd, home, env = tmp_path / "proj", tmp_path / "home", _env(tmp_path)
+    wd.mkdir()
+    home.mkdir()
+    _project_mcp(wd, {"good": _stdio()})
+    _write_json(
+        Path(env["XDG_CONFIG_HOME"]) / "a2c" / "settings.json",
+        {
+            "readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ", "alice:my pw@corp"],
+            "enabledPlugins": {
+                "alice%3Apw%40mp": True,
+                "glpat-xxx%40host%3Apath": True,
+                "Bad_Name@mp": True,
+            },
+        },
+    )
+    monkeypatch.chdir(wd)
+    comp = _FakeComp(home)
+
+    with _m.patch.dict(os.environ, env, clear=False):
+        await run_mcp_approval(comp, None, approve_all=True, settings_flag_path=None)
+
+    out = _no_ws(capsys.readouterr().out)
+    assert "alice%3A" not in out and "pw%40" not in out and "ｐｗ＠" not in out
+    assert "alice:my" not in out and "pw@corp" not in out and "glpat" not in out
+    assert "readRoots[0]" in out and "readRoots[1]" in out and "readRoots[2]" in out
+    assert "enabledPlugins.<redacted-git-source>" in out
+    assert "enabledPlugins.Bad_Name@mp" in out  # 干净非法键仍可定位
+
+
+@pytest.mark.parametrize("name", ["x%3Apw%40host", "glpat-xxx%40host%3Apath"])
+def test_mcp_config_name_mismatch_redacts_encoded_name(tmp_path: Path, name: str) -> None:
+    """#313：``mcp_config`` 构造处（``_sanitize_declaration_name``）共享名字漏斗，编码 / scp-like name 不回显。"""
+    path = tmp_path / "mcp.json"
+    _write_json(path, {"servers": {"clean": {**_stdio(), "name": name}}, "inputs": []})
+
+    resolved = resolve_mcp_config(flag_config_path=path, env=_env(tmp_path), cwd=tmp_path)
+
+    assert resolved.errors
+    reason = resolved.errors[0].reason
+    assert "x%3A" not in reason and "pw%40" not in reason and "glpat" not in reason
+    assert "<redacted-git-source>" in reason

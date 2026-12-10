@@ -251,7 +251,9 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
     **#304 item 1：``enabledPlugins`` 的 map key 同样在此脱敏**（非法键与值非 bool 两处错误共用
     ``enabledPlugins.<key>`` 形状）——**整值**当单一不可信名字过同一名字漏斗（用户 2026-11-23 裁决：
     不拆分、不改「含 ``:`` 即遮」）；干净非法键（``Bad_Name@mp`` / ``alice@corp@mp``）仍逐字可读。
-    其余非 marketplace 子树仍原样保留（不扩面）。
+    **#313 起 ``reason`` 全字段走 reason 轴**（``sanitize_settings_reason``：散文漏斗 + decode-chain
+    userinfo/scp-like 判据，含空白劈开与 >10 层编码；非 marketplace 子树不再原样透传）；``field`` 的
+    脱敏仍只覆盖 ``enabledPlugins`` 与 marketplace 两族（其余字段是校验器拼的静态点路径）。
     **``escape()`` 也不在此层做**：本函数只负责「脱敏 + 拼行」，呈现统一交给
     :func:`emit_settings_errors`（#310 单一出口），避免双重转义——新增 sink 请调它，不要自己再写循环。
     Marketplace declaration errors are redacted here, mirroring rust's ``format_settings_errors``;
@@ -259,7 +261,11 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
     """
     # 函数内 lazy import 沿用本模块既有范式（见 :func:`resolved_settings_with_errors`）：settings.recovery
     # 拉 mcp_clients.model / skills 等重依赖，不该让每个 import ``cli.commands`` 的命令模块都付这份成本。
-    from a2c_smcp.computer.settings.recovery import sanitize_prefixed_name_field, sanitized_marketplace_error
+    from a2c_smcp.computer.settings.recovery import (
+        sanitize_prefixed_name_field,
+        sanitize_settings_reason,
+        sanitized_marketplace_error,
+    )
     from a2c_smcp.computer.settings.schema import FIELD_ENABLED_PLUGINS
 
     lines: list[str] = []
@@ -269,6 +275,9 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
         # #304 item 1：``enabledPlugins`` 的 map key 是手编不可信值（可含 userinfo 形态凭据），
         # **整值**当单一名字过既有名字漏斗——不拆分、不「含 `:` 即遮」；干净非法键仍逐字可读。
         field = sanitize_prefixed_name_field(field, prefixes=(FIELD_ENABLED_PLUGINS,))
+        # #313：marketplace 的 reason 已在 ``sanitized_marketplace_error`` 过同一函数；非 marketplace
+        # reason（如 ``readRoots[i]`` 的 ``invalid path``）在此补上，覆盖 settings show/get 与 boot 审批门。
+        reason = sanitize_settings_reason(reason)
         lines.append(f"⚠ settings.json[{e.scope.value}]: {field} — {reason}")
     return lines
 

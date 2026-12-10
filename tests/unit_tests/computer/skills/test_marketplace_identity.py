@@ -407,6 +407,17 @@ def test_source_conflict_redacts_credential_like_path_in_ledger_key() -> None:
         ("https://host/team/alice:PW_LEAK@example.com/repo.git", "<redacted-git-source>"),  # path 段凭据
         # #281 组合锁：非 URL 键的 `?query` 尾部由 segment 漏斗截断（散文漏斗会原样保留 → 回退即转红）
         ("foo?token=SECRET", "foo<redacted-source>"),
+        # #313：编码 / 全角 scp-like、空白劈开的 userinfo（直接消费者与名字轴共用主漏斗判据）
+        ("glpat-xxx%40host%3Apath", "<redacted-git-source>"),
+        ("glpat-xxx%40host:path", "<redacted-git-source>"),
+        ("glpat-xxx@host%3Apath", "<redacted-git-source>"),
+        ("ｇｌｐａｔ－ｘｘｘ＠ｈｏｓｔ：ｐａｔｈ", "<redacted-git-source>"),
+        ("alice%3Amy%20pw%40corp", "<redacted-git-source>"),
+        # 11 层编码：解码轮数耗尽且终态仍含残留 `%` → fail-closed
+        ("alice%252525252525252525253Apw%2525252525252525252540mp", "<redacted-git-source>"),
+        # 负对照：编码 percent 但无凭据形态
+        ("100%25done", "100%25done"),
+        ("alice@corp", "alice@corp"),
     ],
 )
 def test_redact_ledger_key_matrix(key: str, expected: str) -> None:
