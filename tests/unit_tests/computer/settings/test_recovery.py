@@ -1171,6 +1171,15 @@ def test_sanitize_settings_reason_keeps_device_path_readable(path: str) -> None:
     assert sanitize_settings_reason(reason) == reason
 
 
+def test_sanitize_settings_reason_handles_dense_separators() -> None:
+    """五轮 🔴：稠密分隔符的大 token 必须线性处理（后缀切片 O(n²) 回归锁：函数须正常返回且不改写）。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    big = "C:" + "/" * 20000
+    reason = f"invalid path: POSIX path must be absolute: {big!r}"
+    assert sanitize_settings_reason(reason) == reason
+
+
 def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
     """device 前缀 token 走路径轴 fail-closed：路径段里的编码凭据仍整值占位。"""
     from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
@@ -1195,6 +1204,16 @@ def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
         (
             "malformed git url: https://example.com:8443/team/alice@corp/x",
             "malformed git url: https://example.com:8443/team/alice@corp/x",
+        ),
+        # 五轮 🟡：严格 IPv6 字面量的结构冒号不是 userinfo 分隔符（豁免跨段复核）
+        (
+            "malformed git url: https://[::1]:8443/team/alice@corp/x",
+            "malformed git url: https://[::1]:8443/team/alice@corp/x",
+        ),
+        ("malformed git url: https://[::1]/repo?x=a@b", "malformed git url: https://[::1]/repo"),
+        (
+            "malformed git url: https://bob:t0ken@[::1]:8443/repo?x=a@b",
+            "malformed git url: https://[::1]:8443/repo",
         ),
     ],
 )
