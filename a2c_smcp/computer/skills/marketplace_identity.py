@@ -33,6 +33,7 @@ from a2c_smcp.computer.settings.schema import is_valid_marketplace_name
 from a2c_smcp.computer.skills.manifest import read_marketplace_manifest
 from a2c_smcp.utils.git_url import (
     REDACTED_GIT_SOURCE,
+    credential_like_text,
     decode_chain_any,
     diagnostic_url_for_display,
     has_credential_shape,
@@ -227,6 +228,25 @@ def redact_ledger_key(key: object) -> str:
     if decode_chain_any(shown, has_credential_shape):
         return REDACTED_GIT_SOURCE
     return shown
+
+
+def redact_plugin_id_for_display(pid: str) -> str:
+    """
+    plugin id 的展示值：只脱敏 ``<marketplace>`` 段，保留 ``<plugin>@`` 前缀（#313 共享原语）/
+    Display-safe plugin id ``<plugin>@<marketplace>``.
+
+    pid 形如 ``<plugin>@<marketplace>``；market 段就是账本键（可被手编成携带凭据的串）。整条 pid 交给
+    :func:`redact_ledger_key` 会因含 ``://`` 被判成 URL 而整串占位（丢 plugin 名），故按**第一个** ``@``
+    拆分（plugin 名是严格 kebab，不含 ``@``；market 段可能自带 ``@``，用 rpartition 会切错）后只脱敏
+    market 段。**手编**账本可把凭据样文本塞进 plugin 段 → 同样 fail-closed（``credential_like_text``）。
+
+    marketplace list / plugin list（table + JSON）等账本展示面共用本函数。
+    """
+    plugin, sep, market = pid.partition("@")
+    if not sep:
+        return redact_ledger_key(pid)
+    shown_plugin = REDACTED_GIT_SOURCE if credential_like_text(plugin) else plugin
+    return f"{shown_plugin}@{redact_ledger_key(market)}"
 
 
 def registered_name_for_source(known: Mapping[str, Any], source: object) -> str | None:

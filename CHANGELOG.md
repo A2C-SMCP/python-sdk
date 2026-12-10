@@ -1093,8 +1093,10 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   即整值 `<redacted-git-source>`；轮数耗尽且终态仍有残留 `%`（>10 层编码）同样 fail-closed。
   `alice%3Apw%40mp`、`alice：pw＠mp`、URL authority 编码残留（含 query 里字面 `@` 的干扰形态）、
   encoded / 全角 scp-like（`glpat-xxx%40host%3Apath`）不再回显；`100%25done` / `repo@2.git` /
-  `alice@corp` 等负对照与字面 userinfo URL（host/path 可读）保持不变。marketplace list / plugin list /
-  staging 日志等 `redact_ledger_key` 直接消费者**共用**同一检查。
+  `alice@corp` 等负对照与字面 userinfo URL（host/path 可读）保持不变。marketplace list / staging 日志等
+  `redact_ledger_key` 直接消费者**共用**同一检查；plugin list 的 `<plugin>@<marketplace>` pid 走
+  `redact_plugin_id_for_display`（plugin 段 credential 判据 + market 段 `redact_ledger_key`），table 与
+  JSON 同口径。
 - **reason 轴单一出口（#313）**：`sanitize_settings_reason` 按引号感知 token 扫描（引号包裹的 repr 值
   整体成一个 token，**空白劈开的 userinfo 可无损回收**），逐 token 先过散文漏斗、再对输出判同一
   decode-chain 判据；接入 `format_settings_errors`（非 marketplace）与 `sanitized_marketplace_error`

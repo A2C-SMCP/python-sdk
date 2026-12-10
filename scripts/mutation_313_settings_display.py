@@ -42,12 +42,14 @@ GIT_URL = "a2c_smcp/utils/git_url.py"
 IDENTITY = "a2c_smcp/computer/skills/marketplace_identity.py"
 RECOVERY = "a2c_smcp/computer/settings/recovery.py"
 CLI_INIT = "a2c_smcp/computer/cli/commands/__init__.py"
+CLI_PLUGIN = "a2c_smcp/computer/cli/commands/plugin.py"
 
 T_REC = "tests/unit_tests/computer/settings/test_recovery.py"
 T_ID = "tests/unit_tests/computer/skills/test_marketplace_identity.py"
 T_INIT = "tests/unit_tests/computer/cli/test_commands_init.py"
 T_SET = "tests/unit_tests/computer/cli/test_settings.py"
 T_APPR = "tests/unit_tests/computer/cli/test_mcp_approval.py"
+T_PLUGIN = "tests/unit_tests/computer/cli/test_plugin.py"
 
 _REDACT_CHECK = """    if decode_chain_any(shown, has_credential_shape):
         return REDACTED_GIT_SOURCE
@@ -301,6 +303,28 @@ MUTATIONS: tuple[Mutation, ...] = (
         ),
         (T_REC + "::test_sanitize_settings_reason_redacts_credential_drive_path",),
     ),
+    Mutation(
+        "M23 plugin list pid 回退原值（手编账本 pid 逐字上屏）",
+        (
+            (
+                CLI_PLUGIN,
+                '            {"id": redact_plugin_id_for_display(pid), "enabled": enabled, "scopes": scopes, "mcpServers": deps}',
+                '            {"id": pid, "enabled": enabled, "scopes": scopes, "mcpServers": deps}',
+            ),
+        ),
+        (T_PLUGIN + "::test_plugin_list_redacts_hand_edited_pid",),
+    ),
+    Mutation(
+        "M24 pid 漏斗 plugin 段不脱敏（credential 判据丢失）",
+        (
+            (
+                IDENTITY,
+                "    shown_plugin = REDACTED_GIT_SOURCE if credential_like_text(plugin) else plugin",
+                "    shown_plugin = plugin",
+            ),
+        ),
+        (T_PLUGIN + "::test_plugin_list_redacts_hand_edited_pid",),
+    ),
 )
 
 _ACTIVE_BACKUPS: dict[str, tuple[str, Path]] = {}
@@ -313,7 +337,8 @@ def _digest(path: Path) -> str:
 def _restore_active() -> None:
     for rel, (digest, tmp) in list(_ACTIVE_BACKUPS.items()):
         shutil.copy2(tmp, ROOT / rel)
-        assert _digest(ROOT / rel) == digest, f"restore failed: {rel}"
+        if _digest(ROOT / rel) != digest:
+            raise RuntimeError(f"restore failed: {rel}")
         _ACTIVE_BACKUPS.pop(rel, None)
 
 
@@ -424,7 +449,8 @@ def main() -> int:
             finally:
                 for rel, (digest, tmp) in backups.items():
                     shutil.copy2(tmp, ROOT / rel)
-                    assert _digest(ROOT / rel) == digest, f"restore failed: {rel}"
+                    if _digest(ROOT / rel) != digest:
+                        raise RuntimeError(f"restore failed: {rel}")
                     _ACTIVE_BACKUPS.pop(rel, None)
     finally:
         _restore_active()
