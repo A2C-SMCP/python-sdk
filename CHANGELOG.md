@@ -1104,8 +1104,9 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   （`alice:my pw@corp`）不在 reason 轴覆盖（既有散文口径，另案）；reason 的 Windows 路径分支按
   「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径逐字展示（RFC 3986 userinfo
   不允许分隔符，结构上吞不掉合法 userinfo）。共享原语 `sanitize_path_for_diagnostics` 的字面 marker
-  早退未改（另案，不在本单范围）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），
-  展示差异随镜像单对齐。
+  早退未改（另案，不在本单范围）；authority 内**仅**编码 `@`（username-only、无 `:`）的形态沿用既有
+  `_has_userinfo_shape` 口径（不判 userinfo），另案评估。python 侧比 rust `redact_git_urls_in_text` 严
+  （rust 无 decode-chain），展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 

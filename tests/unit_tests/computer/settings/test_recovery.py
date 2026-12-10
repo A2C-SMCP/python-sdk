@@ -1097,6 +1097,13 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
         ("malformed: ssh://alice%3Ahunter2:22/x@example.com", ("hunter2",), "malformed"),
         ("malformed: https://alice%3Ahunter2?x=@evil.com", ("hunter2",), "malformed"),
         ("malformed: https://alice%3Ahunter2#x=@evil.com", ("hunter2",), "malformed"),
+        # 六轮 🔴：无效 scheme 遗留 `://`，`[hex:hex]` authority 不得冒充合法 IPv6 而绕过复核
+        ("invalid path: POSIX path must be absolute: '1://[dead:cafe]/x@y'", ("dead:cafe",), "invalid path"),
+        (
+            "invalid path: POSIX path must be absolute: '1://[dead:cafe]/repo?token=deadbeef@evil.com'",
+            ("dead:cafe", "deadbeef"),
+            "invalid path",
+        ),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1172,12 +1179,33 @@ def test_sanitize_settings_reason_keeps_device_path_readable(path: str) -> None:
 
 
 def test_sanitize_settings_reason_handles_dense_separators() -> None:
-    """五轮 🔴：稠密分隔符的大 token 必须线性处理（后缀切片 O(n²) 回归锁：函数须正常返回且不改写）。"""
+    """五轮 🔴：稠密分隔符的大 token 必须正常处理且不改写（功能面）。"""
     from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
 
     big = "C:" + "/" * 20000
     reason = f"invalid path: POSIX path must be absolute: {big!r}"
     assert sanitize_settings_reason(reason) == reason
+
+
+def test_scp_like_detect_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """六轮 🟡：用 ``match`` 入参长度总和锁线性（旧后缀切片 ~n²/2；时间断言在同规模下杀不死）。"""
+    from a2c_smcp.computer.settings import recovery as recovery_mod
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    inner = recovery_mod._SCP_LIKE_DETECT_RE
+    seen: list[int] = []
+
+    class _Spy:
+        def match(self, text: str, *args: object, **kwargs: object) -> object:
+            seen.append(len(text))
+            return inner.match(text, *args, **kwargs)
+
+    monkeypatch.setattr(recovery_mod, "_SCP_LIKE_DETECT_RE", _Spy())
+    big = "C:" + "/" * 20000
+    reason = f"invalid path: POSIX path must be absolute: {big!r}"
+    assert sanitize_settings_reason(reason) == reason
+    # 段切：每个非空段最多匹配一次，匹配入参总长 ≤ 原文；后缀切片为 ~n²/2。
+    assert sum(seen) <= 2 * len(big)
 
 
 def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
@@ -1214,6 +1242,11 @@ def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
         (
             "malformed git url: https://bob:t0ken@[::1]:8443/repo?x=a@b",
             "malformed git url: https://[::1]:8443/repo",
+        ),
+        # scope-id IPv6（`%25`）由 ipaddress 接受 → 结构冒号豁免、path @ 可读（六轮 🔴 误伤方向）
+        (
+            "malformed git url: https://[fe80::1%25eth0]/team/alice@corp/x",
+            "malformed git url: https://[fe80::1%25eth0]/team/alice@corp/x",
         ),
     ],
 )

@@ -36,6 +36,7 @@ ownership; process materialization stays with the client (#93).
 from __future__ import annotations
 
 import ast
+import ipaddress
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -394,8 +395,9 @@ def _has_scp_like_source(text: str) -> bool:
     """
     文本**任一分隔符之后**是否呈 scp-like 源（``user@host:``）/ scp-like candidate after any separator.
 
-    ``_SCP_LIKE_DETECT_RE`` 的 path 部分**可空**，故 ``user@host:`` / ``user@host:/abs/path`` 在
-    ``re.split`` 的路径段上都能命中（段切不会漏 path——path 不参与判定）；实现保持线性，避免大
+    ``_SCP_LIKE_DETECT_RE`` **不要求 path**（匹配到 ``:`` 即止），故 ``user@host:`` /
+    ``user@host:/abs/path`` 在 ``re.split`` 的路径段上都能命中（段切不会漏——path 不参与判定）；
+    实现保持线性，避免大
     token（仓库内 settings.json 可提交）上的 O(n²) 切片。ADS 形态
     ``...\\alice@corp\\out.txt:stream`` 因 host 后是分隔符而非 ``:`` 不命中；**同一段内**的
     ``alice@corp:stream`` 与 scp-like 结构不可区分，fail-closed（已知边界，见 CHANGELOG）。
@@ -442,10 +444,15 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
     if _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest):
         return True
     portless = re.sub(r":\d+$", "", authority)
-    # 严格 IPv6 字面量的冒号是结构分隔符，不是 userinfo 分隔符 → 豁免跨段复核（`alice%3Ahunter2`
-    # 不在该字符集内，仍走下一分支）。
-    if re.fullmatch(r"\[[0-9A-Fa-f:.]+\]", portless):
-        return False
+    # 真 IPv6 字面量（`ipaddress` 校验，支持 `%` scope id）的冒号是结构分隔符，不是 userinfo 分隔符
+    # → 豁免跨段复核。字符集正则不够：`[dead:cafe]` 这类非 IPv6 的 `[hex:hex]` 会冒充 user:password。
+    if portless.startswith("[") and portless.endswith("]"):
+        try:
+            ipaddress.IPv6Address(portless[1:-1])
+        except ValueError:
+            pass
+        else:
+            return False
     if ":" not in portless and not _decode_chain_any(portless, lambda form: ":" in form):
         return False
     raw_rest = ""
