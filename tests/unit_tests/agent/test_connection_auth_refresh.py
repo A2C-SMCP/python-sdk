@@ -9,7 +9,8 @@
 - ``auth=None`` 原样传给 socketio；
 - **循环外**（首连 / 宿主手工连接）的异常原样透传（不包装）；重连循环内的规整见
   `tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py`。auth 异常在上游 engineio
-  处理器内的可见性随版本不同（锁定 4.12.3 下可能被吞，见 #318），本文件不断言该层。
+  处理器内的可见性随版本不同（v0.5.2 起依赖下限 engineio>=4.14 / socketio>=5.17，异常以
+  `Connect handler failed: ...` 可见；更旧上游会吞掉且消息为空），本文件不断言该层。
 
 真实重连闭环（强校验 token 的服务端）见
 ``tests/integration_tests/agent/test_agent_auth_refresh_reconnect.py``；本文件只钉参数形态。
@@ -138,11 +139,12 @@ class _BoomAuth(_CountingAuth):
         raise _Boom("signer unavailable")
 
 
-def test_sync_first_connect_provider_exception_surfaces_raw(monkeypatch: pytest.MonkeyPatch) -> None:
-    """**首连**路径 provider 异常原生透传：由 socketio 在连接期求值后原样冒出（不包装）。
+def test_sync_first_connect_provider_exception_not_wrapped_by_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """**首连**路径 provider 异常：SDK **不包装**（本用例钉 SDK 层；求值发生在 connect 期）。
 
-    用「会真实求值 auth 的 connect 替身」驱动——若 `connect_to_server` 退回急切调用或包装异常，
-    `reached` 计数 / 异常类型断言会转红。
+    真实 wire 下 engineio 会把处理器异常包装为 ``ConnectionError('Connect handler failed: ...')``
+    （v0.5.2 依赖下限 engineio>=4.14 / socketio>=5.17，由真实 wire 用例覆盖）；此处用「会真实求值
+    auth 的 connect 替身」验证 SDK 只把 bound method 交给 socketio、不急切调用、不包装异常。
     """
     provider = _BoomAuth()
     agent = SMCPAgentClient(auth_provider=provider)
@@ -160,8 +162,8 @@ def test_sync_first_connect_provider_exception_surfaces_raw(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
-async def test_async_first_connect_provider_exception_surfaces_raw(monkeypatch: pytest.MonkeyPatch) -> None:
-    """async 镜像：首连 provider 异常原生透传。"""
+async def test_async_first_connect_provider_exception_not_wrapped_by_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """async 镜像：首连 provider 异常 SDK 不包装（真实 wire 由 engineio 包装，见同步用例说明）。"""
     provider = _BoomAuth()
     agent = AsyncSMCPAgentClient(auth_provider=provider)
     reached = {"connect": 0}
@@ -183,8 +185,9 @@ def test_foreign_exception_outside_reconnect_loop_propagates_raw(
 ) -> None:
     """**非重连循环**（首连 / 宿主手工连接）的循环外异常必须原生透传——不得被规整成 ConnectionError.
 
-    锁定 engineio 下 auth 异常在处理器内被吞、headers/provider 的首连异常才经本路径；此用例直接替换
-    上游 ``connect`` 抛裸 ``OSError``，钉住 ``if loop_error is None: raise`` 分支。
+    裸 ``OSError`` 钉 catch-all（``if loop_error is None: raise``）分支；headers 首连异常走此路径。
+    auth 的首连异常经上游 engineio 处理器——v0.5.2 下限起包装为
+    ``ConnectionError('Connect handler failed: ...')``，由真实 wire 用例覆盖，不走本分支。
     """
 
     import a2c_smcp.agent.client as async_mod

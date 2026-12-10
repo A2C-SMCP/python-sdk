@@ -7,7 +7,7 @@
 socketio 自动重连窗口的共享护栏 / Shared guards for socketio's auto-reconnect window.
 
 供 Computer（async）与 Agent（async / sync）三个客户端复用。两类缺陷同根——上游 python-socketio
-（5.14.x）的重连循环只认「``_reconnect_abort`` 置位」这一个停止信号，而 SDK 的两个入口都没有接上它：
+（5.14–5.19）的重连循环只认「``_reconnect_abort`` 置位」这一个停止信号，而 SDK 的两个入口都没有接上它：
 
 1. **重连窗口内 ``disconnect()`` 是空操作**（v0.5.0 审查 🔴5）：掉线后 ``namespaces`` 已被清空、
    eio 已断开，上游 ``disconnect()`` 既不发包、也不置 ``_reconnect_abort``、也不触发任何 SDK 钩子
@@ -22,8 +22,9 @@ socketio 自动重连窗口的共享护栏 / Shared guards for socketio's auto-r
    ``__disconnect_final`` ⇒ 既有钩子清意图。
 
 **依赖上游私有属性**（``_reconnect_task`` / ``_reconnect_abort`` / ``reconnecting_clients``）：这是唯一可用的接缝（公开的
-``shutdown()`` 在「已连接」时只做 ``disconnect()``、不适用于「重连循环内部」），已按 5.14.3 源码核对；
-升级 python-socketio 时须复核 ``reconnecting_clients`` 的 append/remove 时点与 ``_handle_reconnect`` 的形状。
+``shutdown()`` 在「已连接」时只做 ``disconnect()``、不适用于「重连循环内部」），已按 5.19.0 源码核对
+（声明下限 5.17.0）；升级 python-socketio 时须复核 ``reconnecting_clients`` 的 append/remove 时点与
+``_handle_reconnect`` 的形状。
 Relies on socketio's private reconnect attributes — the only available seam; re-verify on upgrades.
 """
 
@@ -78,7 +79,7 @@ def _in_reconnecting_clients(client: Any) -> bool:
     """当前客户端是否在上游的**重连中列表**里（``_reconnect_task`` 赋值竞态窗口的可靠信号）。
 
     上游 ``_handle_reconnect`` 进入循环时把自身 append 到 ``socketio.base_client.reconnecting_clients``
-    （首拍 ``connect()`` 之前；5.13 / 5.14.3 / 5.17 一致），结束/放弃时 remove。上游在
+    （首拍 ``connect()`` 之前；5.13–5.19 一致），结束/放弃时 remove。上游在
     ``start_background_task(...)`` **之后**才赋值 ``_reconnect_task``，sync 线程可能因随机负延迟在赋值前
     进入 ``connect()``；此列表按**对象身份**判定，覆盖该窗口。只用于 ``_reconnect_task`` 为 None 的兜底。
     """

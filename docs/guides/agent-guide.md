@@ -146,9 +146,10 @@ class MyAuthProvider(AgentAuthProvider):
     `socket.gaierror` 这类 DNS/TLS 错误，通常已被 requests/httpx 包装）与 `TypeError` 等编程错误同样逃出
     （例外：`RuntimeError` 属既有握手异常族，循环内仍按 Y10 契约规整；`ValueError` 由上游循环自行吞掉后
     重试）。一次瞬时传输失败不会终结自愈，bug 也不会被静默重试掩盖。
-  - `get_connection_auth` 在上游 Engine.IO 建链处理器内求值，异常**不经过 SDK**：锁定版本 python-engineio
-    4.12.3 下处理器异常被上游吞掉，表现为约 1 秒后一个通用的 socketio `ConnectionError`（重连循环按可重试
-    处理）；engineio ≥ 4.14 起处理器异常包装重抛为 `ConnectionError('Connect handler failed')`（升级见 #318）。
+  - `get_connection_auth` 在上游 Engine.IO 建链处理器内求值，异常**不经过 SDK**：当前依赖下限
+    （python-engineio>=4.14 / python-socketio>=5.17，v0.5.2 起）把处理器异常包装重抛为
+    `ConnectionError('Connect handler failed: ...')`（仍是 socketio `ConnectionError`，重连循环按可重试处理）；
+    更旧的上游（engineio 4.12.x）会吞掉异常、表现为约 1 秒后的通用 `ConnectionError`。
     两种形态都只废掉**当次尝试**，下一次重试会重新求值。
   - 异常消息中**不得内嵌 token / secret**（可能进日志）。
 - **不得回调 client**：provider 不得调用同一个 `SMCPAgentClient` / `AsyncSMCPAgentClient` 的任何连接/事件方法

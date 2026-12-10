@@ -129,10 +129,11 @@ injected via ``SMCPComputerClient.connect(url, auth_provider=...)``.
     native path (async is recommended).
 
 Provider 契约（务必遵守）/ Provider contract (must follow):
-  - 异常**不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游限制，跟踪 #201）/
-    exceptions MUST NOT embed secrets (engineio logs their traceback; upstream limitation #201);
-  - 无超时保障：provider 永不返回会无限挂起握手（上游缺陷，跟踪 #201）/
-    no timeout guarantee: a never-returning provider hangs the handshake (upstream defect #201);
+  - 异常**不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游设计立场；#201 已 CLOSED，
+    v0.5.2 起异常可见为 `Connect handler failed: ...`）/
+    exceptions MUST NOT embed secrets (engineio logs their traceback; upstream stance, #201 closed);
+  - 无超时保障：provider 永不返回会无限挂起握手（上游永久立场 socketio#1594；#201 已 CLOSED）/
+    no timeout guarantee: a never-returning provider hangs the handshake (upstream stance; #201 closed);
   - SDK 不持久化、不打印 auth payload / the SDK never persists or logs the auth payload.
 """
 

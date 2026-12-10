@@ -288,9 +288,11 @@ await client.connect(
 
 **Provider 契约（务必遵守）**：
 
-1. **异常不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游限制，跟踪
-   [#201](https://github.com/A2C-SMCP/python-sdk/issues/201)）。
-2. **无超时保障**——provider 永不返回会无限挂起握手（上游缺陷，跟踪 #201）；获取、等待、
+1. **异常不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游设计立场，
+   [#201](https://github.com/A2C-SMCP/python-sdk/issues/201) 已 CLOSED；v0.5.2 起依赖下限
+   engineio>=4.14 / python-socketio>=5.17，异常以 `Connect handler failed: ...` 可见）。
+2. **无超时保障**——provider 永不返回会无限挂起握手（上游永久立场，socketio#1594 拒绝修复；
+   [#201](https://github.com/A2C-SMCP/python-sdk/issues/201) 已 CLOSED）；获取、等待、
    重试凭证由 provider 实现方负责。
 3. provider 异常表现为连接失败，重试节奏沿用 socketio 有界重试，瞬时失败可自愈。
 4. SDK 不持久化、不打印 auth payload。
