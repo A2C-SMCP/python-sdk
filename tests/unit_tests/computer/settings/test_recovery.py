@@ -1196,16 +1196,23 @@ def test_scp_like_detect_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[int] = []
 
     class _Spy:
+        def __getattr__(self, name: str) -> object:
+            # 委托其余 Pattern API（search/fullmatch…），语义等价重构不因 AttributeError 被宽 except 吞掉。
+            return getattr(inner, name)
+
         def match(self, text: str, *args: object, **kwargs: object) -> object:
             seen.append(len(text))
             return inner.match(text, *args, **kwargs)
 
     monkeypatch.setattr(recovery_mod, "_SCP_LIKE_DETECT_RE", _Spy())
-    big = "C:" + "/" * 20000
-    reason = f"invalid path: POSIX path must be absolute: {big!r}"
-    assert sanitize_settings_reason(reason) == reason
-    # 段切：每个非空段最多匹配一次，匹配入参总长 ≤ 原文；后缀切片为 ~n²/2。
-    assert sum(seen) <= 2 * len(big)
+    # 两个夹具：全分隔符（段全空）与单个长非空段（覆盖「段内后缀切片」变体）。
+    for big in ("C:" + "/" * 20000, "C:/" + "a" * 20000):
+        seen.clear()
+        reason = f"invalid path: POSIX path must be absolute: {big!r}"
+        assert sanitize_settings_reason(reason) == reason
+        assert seen, "scp 判据必须被调用（正对照：调用路径被绕开时锁不得空转）"
+        # 段切：每个非空段最多匹配一次，匹配入参总长 ≤ 原文；后缀切片为 ~n²/2。
+        assert sum(seen) <= 2 * len(big)
 
 
 def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
