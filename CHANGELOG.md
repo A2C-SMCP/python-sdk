@@ -1099,7 +1099,7 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   `readRoots[i]` 的 `invalid path: ... 'alice%3Apw%40host'` 与 URL path 段凭据不再上屏；URL path 里的
   普通 `@`（`file:///home/alice@corp/repo.git`）保持可读；Windows drive/device 路径值
   （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）走路径轴保持可读，带凭据 / scp-like user 位
-  PAT 的仍整值占位。
+  PAT 的仍整值占位（同一路径段内的 `alice@corp:stream` 与 scp-like 结构不可区分，fail-closed）。
 - **边界**：解码轮数沿用 `_MAX_CREDENTIAL_DECODE_ROUNDS`（10）；被空白劈开的 userinfo
   （`alice:my pw@corp`）不在 reason 轴覆盖（既有散文口径，另案）；reason 的 Windows 路径分支按
   「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径逐字展示（RFC 3986 userinfo

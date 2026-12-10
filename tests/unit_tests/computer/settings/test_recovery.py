@@ -1092,6 +1092,11 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
             ("hunter2", "alice%3A"),
             "invalid path",
         ),
+        # 四轮 🔴：非默认端口 / query-fragment 里的 @（漏斗先丢 ?/#，须用原始 token 复核）
+        ("malformed: https://alice%3Ahunter2:8443/x@example.com", ("hunter2",), "malformed"),
+        ("malformed: ssh://alice%3Ahunter2:22/x@example.com", ("hunter2",), "malformed"),
+        ("malformed: https://alice%3Ahunter2?x=@evil.com", ("hunter2",), "malformed"),
+        ("malformed: https://alice%3Ahunter2#x=@evil.com", ("hunter2",), "malformed"),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1139,6 +1144,12 @@ def test_sanitize_settings_reason_keeps_drive_path_readable(path: str) -> None:
         # scp-like：user 位 PAT 不得因盘符前缀而蒙混过关（字面 / 编码形态）
         ("C:repos/glpat-xxx@host:path", ("glpat-xxx",)),
         ("C:repos/glpat-xxx%40host%3Apath", ("glpat-xxx",)),
+        # 四轮 🔴：绝对远端 path / 空 path / 编码绝对 path（旧「先切段」会截断 path 而漏判）
+        ("C:repos/glpat-xxx@host:/org/repo.git", ("glpat-xxx",)),
+        ("C:repos/glpat-xxx@host:", ("glpat-xxx",)),
+        ("C:repos/glpat-xxx@host%3A%2Forg%2Frepo.git", ("glpat-xxx",)),
+        # 已知边界：同一路径段内的 `user@host:path` 与 scp-like 结构不可区分 → fail-closed
+        ("C:\\repos\\alice@corp:stream", ("alice@corp",)),
     ],
 )
 def test_sanitize_settings_reason_redacts_credential_drive_path(path: str, secrets: tuple[str, ...]) -> None:
@@ -1175,10 +1186,15 @@ def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
     [
         ("malformed git url: file:///home/alice@corp/repo.git", "malformed git url: file:///home/alice@corp/repo.git"),
         ("malformed git url: https://example.com/repo@2.git", "malformed git url: https://example.com/repo@2.git"),
-        # 端口由既有 URL 漏斗规范化（丢弃），关键是**不整条占位**、host/path 可定位。
+        # 端口由既有 URL 漏斗规范化（默认端口丢弃），关键是**不整条占位**、host/path 可定位。
         (
             "malformed git url: https://example.com:443/team/alice@corp/x",
             "malformed git url: https://example.com/team/alice@corp/x",
+        ),
+        # 非默认端口 + path 普通 @（四轮 🔴 的负对照：端口冒号不得触发跨段复核）
+        (
+            "malformed git url: https://example.com:8443/team/alice@corp/x",
+            "malformed git url: https://example.com:8443/team/alice@corp/x",
         ),
     ],
 )

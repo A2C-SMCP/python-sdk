@@ -86,7 +86,6 @@ from a2c_smcp.computer.skills.staging import DEFAULT_GIT_TIMEOUT, stage_marketpl
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
 from a2c_smcp.utils.git_url import (
     _MAX_CREDENTIAL_DECODE_ROUNDS,
-    _SCP_LIKE_RE,
     REDACTED_GIT_SOURCE,
     redact_git_urls_in_text,
     sanitize_path_for_diagnostics,
@@ -385,20 +384,33 @@ def _windows_path_value_token(token: str) -> tuple[str, str | None] | None:
     return (raw, quote) if any(sep in head for sep in ("/", "\\")) else None
 
 
+# scp-like **探测**形态：`user@host:`（path 可空、可继续含分隔符）。与 git 参数形状
+# `_SCP_LIKE_RE`（ASCII + 必有 path）刻意不同：这里只做展示面 fail-closed 探测，user/host 沿用
+# 旧散文链路口径（允许 Unicode / `~` / 逗号），path 允许为空（缩写端点 `user@host:`）。
+_SCP_LIKE_DETECT_RE = re.compile(r"^[^\s/@\\:]+@[^\s/@\\:]+:")
+
+
 def _has_scp_like_source(text: str) -> bool:
     """
-    文本**某个路径段**是否呈 scp-like 源（``user@host:path``，含 user 位 PAT）/ scp-like segment.
+    文本**任一分隔符之后**是否呈 scp-like 源（``user@host:``）/ scp-like candidate after any separator.
 
-    用 :data:`~a2c_smcp.utils.git_url._SCP_LIKE_RE` 的严格形态（user / host 字符类不含分隔符），
-    避免把 ``C:\\Users\\alice@corp\\out.txt:stream`` 这类路径段 + NTFS ADS 误当凭据。
+    逐后缀在分隔符（``/`` / ``\\``）之后试匹配，而不是先切段再匹配——``user@host:/abs/path`` 与
+    ``user@host:`` 的 path 会在切段处被截断，先切会漏。ADS 形态 ``...\\alice@corp\\out.txt:stream``
+    因 host 后是分隔符而非 ``:`` 不命中；**同一段内**的 ``alice@corp:stream`` 与 scp-like 结构不可
+    区分，fail-closed（已知边界，见 CHANGELOG）。
     """
-    return any(_SCP_LIKE_RE.match(segment) for segment in re.split(r"[/\\]", text))
+    for index in range(len(text)):
+        if index == 0 or text[index - 1] in "/\\":
+            if _SCP_LIKE_DETECT_RE.match(text[index:]):
+                return True
+    return False
 
 
 def _sanitize_windows_path_value(raw: str) -> str:
     """
-    Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态、逐路径段判，user 位
-    PAT 不得因盘符前缀蒙混），再走 :func:`sanitize_source_path`（decode-chain userinfo fail-closed + 路径轴）。
+    Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态、逐分隔符后缀判，
+    user 位 PAT 不得因盘符前缀蒙混），再走 :func:`sanitize_source_path`（decode-chain userinfo
+    fail-closed + 路径轴）。
     """
     stripped = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", raw))
     if _decode_chain_any(stripped, _has_scp_like_source):
@@ -406,7 +418,7 @@ def _sanitize_windows_path_value(raw: str) -> str:
     return sanitize_source_path(raw)
 
 
-def _shown_has_userinfo(shown: str) -> bool:
+def _shown_has_userinfo(token: str, shown: str) -> bool:
     """
     漏斗输出是否仍含 userinfo 形态（#313）/ Residual userinfo check on funnel output.
 
@@ -414,9 +426,12 @@ def _shown_has_userinfo(shown: str) -> bool:
     当 userinfo 冒号——整条判会把 ``file:///home/alice@corp/repo.git`` / ``.../repo@2.git`` 这类
     「path 里的普通 ``@``」误占位（散文漏斗自身约定保留它们）。
 
-    跨段 userinfo 单独补判：authority **无字面** ``:``（排除端口）但解码后新增冒号、且 rest 解码后含
-    ``@``——``https://alice%3Ahunter2/x@example.com`` 的 ``alice:hunter2`` 无法排除（46e13d9 整段判
-    会占位，拆分后若不复核即回归）。
+    跨段 userinfo 单独补判（46e13d9 整段判会占位，拆分后若不复核即回归）：
+
+    1. authority 先剥 ``:\\d+$`` 端口；剩余串**无字面** ``:`` 但解码后新增冒号（``alice%3Ahunter2``）
+       或其余串本身含非端口冒号（IPv6 / 畸形 authority，fail-closed）；
+    2. ``@`` 用**原始 token** 的 rest（含 ``?``/``#``）找——散文漏斗会先丢 query/fragment，
+       只用 shown 会漏 ``https://alice%3Ahunter2?x=@evil.com``。
     """
     if "://" not in shown:
         return _decode_chain_has_userinfo(shown)
@@ -429,9 +444,19 @@ def _shown_has_userinfo(shown: str) -> bool:
     authority, rest = remainder[:cut], remainder[cut:]
     if _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest):
         return True
-    if ":" not in authority and _decode_chain_any(authority, lambda form: ":" in form):
-        return _decode_chain_any(rest, lambda form: "@" in form)
-    return False
+    portless = re.sub(r":\d+$", "", authority)
+    if ":" not in portless and not _decode_chain_any(portless, lambda form: ":" in form):
+        return False
+    raw_rest = ""
+    if "://" in token:
+        _, raw_remainder = token.split("://", 1)
+        raw_cut = len(raw_remainder)
+        for marker in ("/", "?", "#"):
+            pos = raw_remainder.find(marker)
+            if 0 <= pos < raw_cut:
+                raw_cut = pos
+        raw_rest = raw_remainder[raw_cut:]
+    return _decode_chain_any(raw_rest, lambda form: "@" in form)
 
 
 def _sanitize_reason_token(token: str) -> str:
@@ -454,7 +479,7 @@ def _sanitize_reason_token(token: str) -> str:
         # 引号 token 原样由 ``{value!r}`` 生成，安全值也按 repr 重排以保持一致（反斜杠 / 引号转义）。
         return repr(safe) if quote is not None else safe
     shown = sanitize_marketplace_text(token)
-    return REDACTED_GIT_SOURCE if _shown_has_userinfo(shown) else shown
+    return REDACTED_GIT_SOURCE if _shown_has_userinfo(token, shown) else shown
 
 
 def sanitize_settings_reason(reason: str) -> str:
