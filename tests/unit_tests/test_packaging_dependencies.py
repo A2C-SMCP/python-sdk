@@ -419,6 +419,32 @@ def test_server_extra_declares_the_lazily_imported_runners() -> None:
     )
 
 
+def test_socketio_engineio_floors_encode_upstream_fixes() -> None:
+    """#318 回归锁：core 依赖下限必须编码 #201 A（engineio 4.14.0）/ C（socketio 5.17.0）修复。
+
+    运行期测试在本地/CI 恒定解析到最新版（5.19.x / 4.15.x），删掉 engineio 显式下限或降低 socketio
+    下限后它们仍全绿；但下游 pin 在 ``socketio==5.17.0`` 的环境会回落到 engineio 4.13.x —— A 缺陷
+    （provider 异常被吞）回归且 CI 无法发现。故在此对声明面单点钉死（同 yaml / server extra 手法）。
+    """
+    declaration = _load_declaration()
+    core = {_canonical(req.name): req for req in declaration.core}
+
+    socketio_req = core.get("python-socketio")
+    assert socketio_req is not None, "python-socketio 必须在 [project] dependencies（core）"
+    assert socketio_req.specifier.contains("5.17.0"), "#201 C 修复在 python-socketio 5.17.0；下限不得更低"
+    assert not socketio_req.specifier.contains("5.16.9"), "下限必须排除 5.16.x（不含 C 修复）"
+    assert not socketio_req.specifier.contains("6.0.0"), "上限须排除 6.x（未验证的大版本）"
+
+    engineio_req = core.get("python-engineio")
+    assert engineio_req is not None, (
+        "python-engineio 必须**显式**声明在 core：socketio 5.17 只要求 engineio>=4.13.2，"
+        "不足以保证 #201 A 修复（4.14.0）——下游 pin socketio 时会回落 4.13.x。"
+    )
+    assert engineio_req.specifier.contains("4.14.0"), "#201 A 修复在 python-engineio 4.14.0；下限不得更低"
+    assert not engineio_req.specifier.contains("4.13.2"), "下限必须排除 4.13.x（不含 A 修复）"
+    assert not engineio_req.specifier.contains("5.0.0"), "上限须排除 5.x（未验证的大版本）"
+
+
 def _find_gating_probe() -> tuple[str, frozenset[str], str, str] | None:
     """
     找一个可作 marker 不变量探针的发行包，返回 ``(发行包, 默认依赖名集, gated 依赖名, marker 文本)``。

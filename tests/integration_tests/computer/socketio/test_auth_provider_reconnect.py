@@ -34,6 +34,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from socketio import ASGIApp, AsyncServer
+from socketio.exceptions import ConnectionError as SioConnectionError
 
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.socketio.client import SMCPComputerClient
@@ -148,6 +149,39 @@ async def test_auth_provider_token_rotation_on_auto_reconnect(auth_server: _Auth
         # 重连后命名空间持新 socketio sid（≠ 首连 sid），客户端处于已连接态 / namespace re-established
         # with a fresh socketio-level sid after reconnect; client is connected again.
         assert client.namespaces[SMCP_NAMESPACE] != first_sid
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_first_connect_provider_error_surfaces_with_original_message(
+    auth_server: _AuthRecordingNamespace, basic_server_port: int
+) -> None:
+    """#318：首连 provider 异常经 engineio 包装为 socketio ``ConnectionError``，且带出 provider 自己的文案。
+
+    只断言「socketio ``ConnectionError`` + 原文子串」，**不依赖**上游前缀（``Connect handler failed``）——
+    前缀属上游实现细节；文案可见性才是 #318 升级的验收点（旧上游会吞成空消息）。
+    """
+
+    class _ProviderBoom(RuntimeError):
+        pass
+
+    async def provider() -> dict[str, str]:
+        raise _ProviderBoom("signer unavailable (wire #318)")
+
+    client = SMCPComputerClient(computer=MagicMock(spec=Computer), reconnection=False)
+    try:
+        with pytest.raises(SioConnectionError) as excinfo:
+            await client.connect(
+                f"http://localhost:{basic_server_port}",
+                auth_provider=provider,
+                socketio_path="/socket.io",
+                namespaces=[SMCP_NAMESPACE],
+            )
+        assert "signer unavailable (wire #318)" in str(excinfo.value), (
+            "v0.5.2 依赖下限应让 provider 异常文案可见（旧上游会吞成空消息）"
+        )
+        assert auth_server.auth_record == [], "握手 handler 失败 → 服务端不应记录任何 CONNECT"
     finally:
         await client.disconnect()
 

@@ -7,7 +7,7 @@
 socketio 自动重连窗口的共享护栏 / Shared guards for socketio's auto-reconnect window.
 
 供 Computer（async）与 Agent（async / sync）三个客户端复用。两类缺陷同根——上游 python-socketio
-（5.14.x）的重连循环只认「``_reconnect_abort`` 置位」这一个停止信号，而 SDK 的两个入口都没有接上它：
+（5.14–5.19）的重连循环只认「``_reconnect_abort`` 置位」这一个停止信号，而 SDK 的两个入口都没有接上它：
 
 1. **重连窗口内 ``disconnect()`` 是空操作**（v0.5.0 审查 🔴5）：掉线后 ``namespaces`` 已被清空、
    eio 已断开，上游 ``disconnect()`` 既不发包、也不置 ``_reconnect_abort``、也不触发任何 SDK 钩子

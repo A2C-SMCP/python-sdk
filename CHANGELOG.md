@@ -488,6 +488,11 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
     `_reconnect_abort` / `reconnecting_clients` / `_handle_reconnect` append-remove、`retry=False`）
     已在 5.19.0 逐一复核未变（声明下限 5.17.0）。
   - 上游 B（socketio#1594：provider 无超时）维持永久拒绝；本单不实现超时，provider 侧自带缓存/超时。
+  - **下游升级须知**：新硬下限 `python-socketio>=5.17.0` 与仍 pin 5.13.0 的嵌入式宿主（如 TFRS 现场）冲突
+    （pip `ResolutionImpossible`）；宽松 pin 的环境会解析到 5.19.x（socketio 的 `Requires-Dist` 再带入
+    engineio>=4.15.1）。下游须显式抬到 `python-socketio>=5.17.0` + `python-engineio>=4.14.0`；异常可见性
+    取决于**实际解析版本**（<4.14 仍会被吞）。5.18/5.19 拉入的 server 行为变化（连接完成前事件、重复连接、
+    connect handler 期间断连）需嵌入式宿主复验。
 - **`enable_plugin` 注入回调成组 + 异常类型统一（#289，嵌入式宿主升级面）**：`register_server` 现要求同时提供
   `existing_bundle_ids` **与** `remove_server`（写后失败必须能运行期摘除本次 attempt 新挂的 server；无摘除需求
   请传 no-op），缺任一即 `PluginInstallError`；enable 阶段异常统一为 `PluginInstallError`（此前可能原样抛
