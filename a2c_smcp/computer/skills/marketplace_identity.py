@@ -33,7 +33,9 @@ from a2c_smcp.computer.settings.schema import is_valid_marketplace_name
 from a2c_smcp.computer.skills.manifest import read_marketplace_manifest
 from a2c_smcp.utils.git_url import (
     REDACTED_GIT_SOURCE,
+    decode_chain_any,
     diagnostic_url_for_display,
+    has_credential_shape,
     sanitize_segment_for_diagnostics,
 )
 from a2c_smcp.utils.logger import get_logger
@@ -210,14 +212,21 @@ def redact_ledger_key(key: object) -> str:
     2. 其余 → 走 **#281 单值/segment 漏斗** :func:`sanitize_segment_for_diagnostics`——它是「单个不可信值」
        的正确原语（先转义控制字符、空白不作 token 边界、scp-like/userinfo 整值 fail-closed，并补 path 轴
        兜住 ``?``/``#`` 尾部）；散文漏斗（``sanitize_text_for_diagnostics``）刻意保留空白与换行，不适用。
+    3. **对漏斗输出再跑 decode-chain（#313）**：percent-decode → NFKC 任一形态呈 userinfo / scp-like
+       （含 >10 层残留转义）即整值占位。判在漏斗**之后**是关键——段/URL 漏斗只认字面 marker，
+       encoded authority / encoded scp-like 只有对输出再判才现形。名字轴
+       :func:`~a2c_smcp.computer.settings.recovery.sanitize_marketplace_name` 与 marketplace list /
+       plugin list / staging 日志等直接消费者**共用**本检查。
 
-    已知边界：**裸 token**（如 ``glpat-…``）不可识别，属既有口径。
+    已知边界：**裸 token**（如 ``glpat-…``，无 ``@``）不可识别，属既有口径；authority 内仅编码
+    ``@``（username-only、无 ``:``）的 URL 形态在名字轴整体 fail-closed（见 CHANGELOG）。
     """
     if not isinstance(key, str):
         return REDACTED_GIT_SOURCE
-    if "://" in key:
-        return diagnostic_url_for_display(key)
-    return sanitize_segment_for_diagnostics(key)
+    shown = diagnostic_url_for_display(key) if "://" in key else sanitize_segment_for_diagnostics(key)
+    if decode_chain_any(shown, has_credential_shape):
+        return REDACTED_GIT_SOURCE
+    return shown
 
 
 def registered_name_for_source(known: Mapping[str, Any], source: object) -> str | None:

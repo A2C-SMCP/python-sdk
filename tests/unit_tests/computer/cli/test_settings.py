@@ -589,9 +589,18 @@ def test_settings_commands_redact_enabled_plugins_credentials(
 def test_settings_commands_redact_encoded_enabled_plugins_key(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str,
 ) -> None:
-    """percent-encoded / NFKC 全角非法键：展示行整值占位，干净负对照仍可读。"""
+    """percent-encoded / NFKC 全角 / scp-like 非法键：展示行整值占位，干净负对照仍可读。"""
     home, env = _home(tmp_path), _env(tmp_path)
-    _write_user_settings(env, {"enabledPlugins": {"alice%3Apw%40mp": True, "Bad_Name@mp": True}})
+    _write_user_settings(
+        env,
+        {
+            "enabledPlugins": {
+                "alice%3Apw%40mp": True,
+                "glpat-xxx%40host%3Apath": True,
+                "Bad_Name@mp": True,
+            }
+        },
+    )
     capsys.readouterr()
 
     if command == "show":
@@ -600,7 +609,7 @@ def test_settings_commands_redact_encoded_enabled_plugins_key(
         assert settings_cmd.settings_get(home, env, "strictKnownMarketplaces", scope="user", json_output=True) == 1
     err = _no_ws(capsys.readouterr().err)
 
-    assert "alice%3A" not in err and "pw%40" not in err
+    assert "alice%3A" not in err and "pw%40" not in err and "glpat" not in err
     assert "enabledPlugins.<redacted-git-source>" in err
     assert "enabledPlugins.Bad_Name@mp" in err
 
@@ -613,7 +622,15 @@ def test_settings_commands_redact_encoded_read_roots_reason(
     home, env = _home(tmp_path), _env(tmp_path)
     _write_user_settings(
         env,
-        {"readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ", str(tmp_path / "ok")]},
+        {
+            "readRoots": [
+                "alice%3Apw%40host",
+                "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ",
+                "alice:my pw@corp",
+                "glpat-xxx%40host%3Apath",
+                str(tmp_path / "ok"),
+            ]
+        },
     )
     capsys.readouterr()
 
@@ -624,5 +641,7 @@ def test_settings_commands_redact_encoded_read_roots_reason(
     err = _no_ws(capsys.readouterr().err)
 
     assert "alice%3A" not in err and "pw%40" not in err and "ｐｗ＠" not in err
-    assert "readRoots[0]" in err and "readRoots[1]" in err
+    assert "alice:my" not in err and "pw@corp" not in err and "glpat" not in err
+    for index in range(4):
+        assert f"readRoots[{index}]" in err
     assert "<redacted-git-source>" in err

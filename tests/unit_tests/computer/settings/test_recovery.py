@@ -994,6 +994,13 @@ def test_sanitize_marketplace_text_keeps_prose_shape() -> None:
         ("https://bob:t0ken@alice%3Apw%40host/repo", "t0ken"),
         # 跨段：编码冒号在 authority、@ 在 path（三轮复审 🔴）
         ("https://alice%3Ahunter2/x@example.com", "hunter2"),
+        # 架构师终审 🔴：encoded / 全角 / 仅编码其一的 scp-like（user 位 PAT）
+        ("glpat-xxx%40host%3Apath", "glpat-xxx"),
+        ("glpat-xxx%40host:path", "glpat-xxx"),
+        ("glpat-xxx@host%3Apath", "glpat-xxx"),
+        ("ｇｌｐａｔ－ｘｘｘ＠ｈｏｓｔ：ｐａｔｈ", "ｇｌｐａｔ"),
+        # username-only 编码 authority（名字轴整体 fail-closed）
+        ("https://glpat-xxx%40host/repo", "glpat-xxx"),
     ],
 )
 def test_marketplace_name_fails_closed_on_encoded_userinfo_shape(dirty: str, secret: str) -> None:
@@ -1104,6 +1111,24 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
             ("dead:cafe", "deadbeef"),
             "invalid path",
         ),
+        # 架构师终审 🔴：encoded / 全角 scp-like（user 位 PAT）
+        ("invalid path: POSIX path must be absolute: 'glpat-xxx%40host%3Apath'", ("glpat-xxx",), "invalid path"),
+        (
+            "invalid path: POSIX path must be absolute: 'ｇｌｐａｔ－ｘｘｘ＠ｈｏｓｔ：ｐａｔｈ'",
+            ("ｇｌｐａｔ",),
+            "invalid path",
+        ),
+        # 架构师终审 🟡1：空白劈开的 userinfo（引号 token 整体回收）
+        (
+            "invalid path: POSIX path must be absolute: 'alice:my pw@corp'",
+            ("alice:my", "pw@corp"),
+            "invalid path",
+        ),
+        (
+            "invalid path: POSIX path must be absolute: 'alice%3Amy pw%40corp'",
+            ("alice%3A", "pw%40"),
+            "invalid path",
+        ),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1124,6 +1149,44 @@ def test_sanitize_settings_reason_redacts_every_dirty_token() -> None:
 
     out = sanitize_settings_reason("bad 'alice%3Apw%40a' and 'bob%3At0ken%40b' end")
     assert out == "bad <redacted-git-source> and <redacted-git-source> end"
+
+
+def test_sanitize_settings_reason_keeps_spaced_clean_path_readable() -> None:
+    """空白劈开修复的负对照：含空格的干净路径（无 ``:`` 前 ``@``）保持可读。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    reason = "invalid path: POSIX path must be absolute: '/tmp/my docs/alice@corp/x'"
+    assert sanitize_settings_reason(reason) == reason
+
+
+@pytest.mark.parametrize("layers", [9, 10, 11])
+def test_marketplace_name_deep_percent_layers(layers: int) -> None:
+    """架构师终审 🟡2：9/10 层在解码链内；11 层轮数耗尽且仍有残留 ``%`` → fail-closed。"""
+    from urllib.parse import quote
+
+    from a2c_smcp.computer.settings.recovery import sanitize_marketplace_name
+
+    dirty = "alice:pw@mp"
+    for _ in range(layers):
+        dirty = quote(dirty, safe="")
+    out = sanitize_marketplace_name(dirty)
+    assert out == "<redacted-git-source>"
+    assert "pw" not in out
+
+
+@pytest.mark.parametrize("layers", [9, 10, 11])
+def test_sanitize_settings_reason_deep_percent_layers(layers: int) -> None:
+    """reason 轴同样覆盖 9/10/11 层（11 层由轮数耗尽 fail-closed 兜住）。"""
+    from urllib.parse import quote
+
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    dirty = "alice:pw@mp"
+    for _ in range(layers):
+        dirty = quote(dirty, safe="")
+    out = sanitize_settings_reason(f"invalid path: POSIX path must be absolute: {dirty!r}")
+    assert "alice" not in out and "pw" not in out
+    assert "<redacted-git-source>" in out
 
 
 @pytest.mark.parametrize(
@@ -1189,10 +1252,10 @@ def test_sanitize_settings_reason_handles_dense_separators() -> None:
 
 def test_scp_like_detect_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
     """六轮 🟡：用 ``match`` 入参长度总和锁线性（旧后缀切片 ~n²/2；时间断言在同规模下杀不死）。"""
-    from a2c_smcp.computer.settings import recovery as recovery_mod
     from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+    from a2c_smcp.utils import git_url as git_url_mod
 
-    inner = recovery_mod._SCP_LIKE_DETECT_RE
+    inner = git_url_mod._SCP_LIKE_DETECT_RE
     seen: list[int] = []
 
     class _Spy:
@@ -1204,15 +1267,21 @@ def test_scp_like_detect_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
             seen.append(len(text))
             return inner.match(text, *args, **kwargs)
 
-    monkeypatch.setattr(recovery_mod, "_SCP_LIKE_DETECT_RE", _Spy())
-    # 两个夹具：全分隔符（段全空）与单个长非空段（覆盖「段内后缀切片」变体）。
-    for big in ("C:" + "/" * 20000, "C:/" + "a" * 20000):
-        seen.clear()
-        reason = f"invalid path: POSIX path must be absolute: {big!r}"
-        assert sanitize_settings_reason(reason) == reason
-        assert seen, "scp 判据必须被调用（正对照：调用路径被绕开时锁不得空转）"
-        # 段切：每个非空段最多匹配一次，匹配入参总长 ≤ 原文；后缀切片为 ~n²/2。
-        assert sum(seen) <= 2 * len(big)
+    monkeypatch.setattr(git_url_mod, "_SCP_LIKE_DETECT_RE", _Spy())
+    # 夹具 1：全分隔符（段全空）——锁「后缀切片变体」的 sum 爆炸。
+    big = "C:" + "/" * 20000
+    reason = f"invalid path: POSIX path must be absolute: {big!r}"
+    assert sanitize_settings_reason(reason) == reason
+    assert sum(seen) <= 2 * len(big)
+    # 夹具 2：单个长非空段——正对照：长段必须真正进入 scp 判据（绕开路径分支预检时
+    # 只有静态短 token 会被 match，max(seen) 远小于段长）。
+    long_big = "C:/" + "a" * 20000
+    seen.clear()
+    reason = f"invalid path: POSIX path must be absolute: {long_big!r}"
+    assert sanitize_settings_reason(reason) == reason
+    assert seen, "scp 判据必须被调用（正对照：调用路径被绕开时锁不得空转）"
+    assert max(seen) >= len(long_big) - 5, "长路径段必须进入 scp 判据（路径分支预检被绕开即转红）"
+    assert sum(seen) <= 2 * len(long_big)
 
 
 def test_sanitize_settings_reason_redacts_credential_device_path() -> None:

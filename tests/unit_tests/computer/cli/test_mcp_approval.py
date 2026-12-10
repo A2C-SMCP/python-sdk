@@ -1076,8 +1076,12 @@ async def test_settings_error_lines_redact_encoded_readroots_and_plugin_key(
     _write_json(
         Path(env["XDG_CONFIG_HOME"]) / "a2c" / "settings.json",
         {
-            "readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ"],
-            "enabledPlugins": {"alice%3Apw%40mp": True, "Bad_Name@mp": True},
+            "readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ", "alice:my pw@corp"],
+            "enabledPlugins": {
+                "alice%3Apw%40mp": True,
+                "glpat-xxx%40host%3Apath": True,
+                "Bad_Name@mp": True,
+            },
         },
     )
     monkeypatch.chdir(wd)
@@ -1088,18 +1092,21 @@ async def test_settings_error_lines_redact_encoded_readroots_and_plugin_key(
 
     out = _no_ws(capsys.readouterr().out)
     assert "alice%3A" not in out and "pw%40" not in out and "ｐｗ＠" not in out
-    assert "readRoots[0]" in out and "readRoots[1]" in out
+    assert "alice:my" not in out and "pw@corp" not in out and "glpat" not in out
+    assert "readRoots[0]" in out and "readRoots[1]" in out and "readRoots[2]" in out
     assert "enabledPlugins.<redacted-git-source>" in out
     assert "enabledPlugins.Bad_Name@mp" in out  # 干净非法键仍可定位
 
 
-def test_mcp_config_name_mismatch_redacts_encoded_name(tmp_path: Path) -> None:
-    """#313：``mcp_config`` 构造处（``_sanitize_declaration_name``）共享名字漏斗，编码 name 不回显。"""
+@pytest.mark.parametrize("name", ["x%3Apw%40host", "glpat-xxx%40host%3Apath"])
+def test_mcp_config_name_mismatch_redacts_encoded_name(tmp_path: Path, name: str) -> None:
+    """#313：``mcp_config`` 构造处（``_sanitize_declaration_name``）共享名字漏斗，编码 / scp-like name 不回显。"""
     path = tmp_path / "mcp.json"
-    _write_json(path, {"servers": {"clean": {**_stdio(), "name": "x%3Apw%40host"}}, "inputs": []})
+    _write_json(path, {"servers": {"clean": {**_stdio(), "name": name}}, "inputs": []})
 
     resolved = resolve_mcp_config(flag_config_path=path, env=_env(tmp_path), cwd=tmp_path)
 
     assert resolved.errors
-    assert "x%3A" not in resolved.errors[0].reason and "pw%40" not in resolved.errors[0].reason
-    assert "<redacted-git-source>" in resolved.errors[0].reason
+    reason = resolved.errors[0].reason
+    assert "x%3A" not in reason and "pw%40" not in reason and "glpat" not in reason
+    assert "<redacted-git-source>" in reason

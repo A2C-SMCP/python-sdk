@@ -38,12 +38,10 @@ from __future__ import annotations
 import ast
 import ipaddress
 import re
-import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from a2c_smcp.computer.mcp_clients.model import MCPServerConfig
 from a2c_smcp.computer.settings.installer import materialize_plugin
@@ -86,10 +84,23 @@ from a2c_smcp.computer.skills.sources import safe_exception_text
 from a2c_smcp.computer.skills.staging import DEFAULT_GIT_TIMEOUT, stage_marketplace_skills
 from a2c_smcp.utils.bundle_id import resolve_bundle_id
 from a2c_smcp.utils.git_url import (
-    _MAX_CREDENTIAL_DECODE_ROUNDS,
+    _WINDOWS_DEVICE_PREFIX_RE,
+    _WINDOWS_DRIVE_PREFIX_RE,
     REDACTED_GIT_SOURCE,
     redact_git_urls_in_text,
     sanitize_path_for_diagnostics,
+)
+from a2c_smcp.utils.git_url import (
+    decode_chain_any as _decode_chain_any,
+)
+from a2c_smcp.utils.git_url import (
+    has_credential_shape as _has_credential_shape,
+)
+from a2c_smcp.utils.git_url import (
+    has_scp_like_source as _has_scp_like_source,
+)
+from a2c_smcp.utils.git_url import (
+    has_userinfo_shape as _has_userinfo_shape,
 )
 from a2c_smcp.utils.logger import get_logger
 
@@ -222,20 +233,15 @@ def sanitize_marketplace_name(name: str) -> str:
     保留 path），而账本键/市场名是**单个不可信值**，path 段里的 ``alice:PW@example.com`` 会照原样回显
     （#261 的口径）。名字走段漏斗，散文（``reason``）才走散文脱敏。
 
-    #313：字面判据（``@`` / ``?`` / ``#``）看不到 **percent-encoded** 与 **NFKC 全角**形态。先走既有
-    漏斗（URL 漏斗剥字面 userinfo / 丢弃 query+fragment、段漏斗遮 path 段凭据），**再对漏斗输出**判
-    ``percent-decode → NFKC`` 解码链（复用 :func:`_decode_chain` / :func:`_has_userinfo_shape`，与
-    :func:`sanitize_source_path` 同源）：任一形态仍呈 userinfo 即整值占位。判在漏斗**之后**是关键——
-    URL 漏斗只判 path，host/authority 里的 percent 残留（``https://alice%3Apw%40host/repo``）只有
-    对输出再判才现形；而 query/fragment 里的字面 ``@`` 会误导「原文是字面 userinfo」的豁免判据。
+    #313：字面判据（``@`` / ``?`` / ``#``）看不到 **percent-encoded** / **NFKC 全角** / scp-like 形态。
+    判据已下沉到主漏斗 :func:`~a2c_smcp.computer.skills.marketplace_identity.redact_ledger_key`
+    （先走段/URL 漏斗、再对输出跑 percent-decode → NFKC 解码链，含轮数耗尽 fail-closed）——名字轴与
+    marketplace list / plugin list / staging 日志等**直接消费者**共用同一检查。
 
     刻意**不**改 ``utils.git_url`` 的 ``_UNSAFE_CHAR_CATEGORIES``：那是全仓展示面的转义器，口径已冻结
     （「Cf 与 rust 口径一致不处理」指 ``escape_unsafe_chars``），本函数只服务 settings 诊断面。
     """
-    shown = scrub_diagnostic_chars(redact_ledger_key(name))
-    if _decode_chain_has_userinfo(shown):
-        return REDACTED_GIT_SOURCE
-    return shown
+    return scrub_diagnostic_chars(redact_ledger_key(name))
 
 
 def sanitize_marketplace_text(text: str) -> str:
@@ -270,91 +276,18 @@ def sanitize_prefixed_name_field(field: str, *, prefixes: tuple[str, ...]) -> st
     return field
 
 
-_WINDOWS_DEVICE_PREFIX_RE = re.compile(r"^\\\\[?.]\\")
-# 盘符**不要求后跟斜杠**：`C:repos\\x`（drive-relative）与 `C:\\repos\\x` 都必须剥；剥掉后剩余串仍要过
-# userinfo 判据，故不会掩盖 `c:alice:pw@host` 这类形态（`:` 仍在）。
-_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
-
-
-def _decode_chain(text: str) -> list[str]:
-    """
-    原文 + 逐轮 ``percent-decode → NFKC`` 的中间形态（#293；与 #282 同一解码链口径）/
-    Raw text plus each percent-decode/NFKC iteration.
-
-    顺序是 **percent-decode → NFKC**（先解码再归一，全角 ``％３A`` 解码后才是 ``：``）。
-    与 :func:`~a2c_smcp.utils.git_url.credential_like_text` **共用同一个轮数上界**
-    :data:`~a2c_smcp.utils.git_url._MAX_CREDENTIAL_DECODE_ROUNDS`（只保证终止；覆盖面由判据本身保证）。
-    NFKC 是必需的：全角 ``：`` / ``＠`` / ``％３A`` 不归一就判不出来。
-    """
-    forms = [text]
-    current = text
-    for _ in range(_MAX_CREDENTIAL_DECODE_ROUNDS):
-        decoded = unicodedata.normalize("NFKC", unquote(current))
-        if decoded == current:  # 不动点：再迭代也不变
-            break
-        forms.append(decoded)
-        current = decoded
-    return forms
-
-
-def _has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bool:
-    """
-    文本是否**无法排除** ``user:secret@host``（#293 的 fail-closed 判据）/ Cannot rule out userinfo.
-
-    判据：剥掉 Windows 盘符前缀后，**最后一个** ``@`` 出现在**第一个** ``:`` 之后。
-
-    - 用 ``rfind("@")`` 而非 ``find``：``alice@corp:pw@example.com`` 的首个 ``@`` 在 ``:`` 之前，
-      只看首个会漏（复审 2🔴）。
-    - 用**整条文本**而非逐段：凭据里的字面 ``\\`` / ``/``（``alice:pw/x@example.com``）会把一个 userinfo
-      拆成两段，逐段判定同样会漏（复审 3🟡）。
-    - 剥盘符 / 设备前缀（``strip_windows_prefixes=True``，**路径轴专用**）：``C:\\repos\\alice@corp\\x``、
-      ``C:repos\\alice@corp\\x``（drive-relative）、``\\\\?\\C:\\repos\\...`` / ``\\\\.\\C:\\repos\\...``
-      里的 ``:`` 是盘符，不是 userinfo 分隔符；不剥会误遮 Windows 路径（架构师点名的负对照）。
-
-    #313：名字 / 散文 token 不是文件系统路径，须传 ``strip_windows_prefixes=False``——否则
-    ``x:pw@host`` 的**单字母用户名**会被当成盘符剥掉（``x:`` → ``pw@host`` 无 ``:``）而漏判。
-    代价是 ``C:\\repos\\alice@corp`` 这类路径形名字会 fail-closed（名字本应是 kebab，接受）。
-
-    刻意**不用** :func:`~a2c_smcp.utils.git_url.credential_like_text`：该谓词对任意 ``@`` / ``:`` / 残留 ``%``
-    都返回 ``True``（``alice@corp``、``100%25done``、``repo@2.git`` 全命中），直接套用会把「普通路径」整条
-    遮蔽，打翻负对照。本判据只回答「能不能排除 userinfo」，更窄但可证明。
-    """
-    if strip_windows_prefixes:
-        text = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", text))
-    colon = text.find(":")
-    return text.rfind("@") > colon >= 0
-
-
-def _decode_chain_any(text: str, predicate: Callable[[str], bool]) -> bool:
-    """
-    原文与每个 ``percent-decode → NFKC`` 形态是否有一项满足 ``predicate``（#313）/
-    Whether any decode-chain form satisfies ``predicate``.
-
-    decode-chain 迭代的**单一入口**（名字 / reason / ``source_path`` 三轴共用）。展示面判据不得可抛：
-    解码或谓词的意外按 fail-closed（``True``）处理。
-    """
-    try:
-        return any(predicate(form) for form in _decode_chain(text))
-    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
-        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
+# 引号包裹的 repr 值（reason 内嵌的 ``{value!r}``），可含空白；转义引号不截断。
+_QUOTED_TOKEN_RE = re.compile(r"^(?P<quote>['\"])(?P<body>.*)(?P=quote)$", re.DOTALL)
+# reason token 扫描：引号包裹的 repr 值整体成一个 token（**空白劈开的 userinfo 可无损回收**）；
+# 其余按空白切。引号内允许 ``\'`` / ``\"`` 转义。
+_REASON_SPAN_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|\S+")
 
 
 def _decode_chain_has_userinfo(text: str, *, strip_windows_prefixes: bool = False) -> bool:
-    """
-    原文与每个 ``percent-decode → NFKC`` 形态是否无法排除 userinfo（#313）/
-    Whether any decode-chain form cannot rule out userinfo.
-
-    与 :func:`_has_userinfo_shape` 同源（同一解码链 / 轮数上界）。名字与散文 token 默认**不剥** Windows
-    盘符前缀（见该函数 #313 说明）；路径值（``source_path``）传 ``strip_windows_prefixes=True`` 以保留可读性。
-    """
+    """原文与每个解码形态是否无法排除 userinfo（``_decode_chain_any`` 的 userinfo 特化）。"""
     return _decode_chain_any(
         text, lambda form: _has_userinfo_shape(form, strip_windows_prefixes=strip_windows_prefixes)
     )
-
-
-_WHITESPACE_SPLIT_RE = re.compile(r"(\s+)")
-# 引号包裹的 repr 值（reason 内嵌的 ``{value!r}``）；token 已按空白切开，故只处理首尾配对引号。
-_QUOTED_TOKEN_RE = re.compile(r"^(?P<quote>['\"])(?P<body>.*)(?P=quote)$", re.DOTALL)
 
 
 def _windows_path_value_token(token: str) -> tuple[str, str | None] | None:
@@ -385,26 +318,6 @@ def _windows_path_value_token(token: str) -> tuple[str, str | None] | None:
     return (raw, quote) if any(sep in head for sep in ("/", "\\")) else None
 
 
-# scp-like **探测**形态：`user@host:`（path 可空、可继续含分隔符）。与 git 参数形状
-# `_SCP_LIKE_RE`（ASCII + 必有 path）刻意不同：这里只做展示面 fail-closed 探测，user/host 沿用
-# 旧散文链路口径（允许 Unicode / `~` / 逗号），path 允许为空（缩写端点 `user@host:`）。
-_SCP_LIKE_DETECT_RE = re.compile(r"^[^\s/@\\:]+@[^\s/@\\:]+:")
-
-
-def _has_scp_like_source(text: str) -> bool:
-    """
-    文本**任一分隔符之后**是否呈 scp-like 源（``user@host:``）/ scp-like candidate after any separator.
-
-    ``_SCP_LIKE_DETECT_RE`` **不要求 path**（匹配到 ``:`` 即止），故 ``user@host:`` /
-    ``user@host:/abs/path`` 在 ``re.split`` 的路径段上都能命中（段切不会漏——path 不参与判定）；
-    实现保持线性，避免大
-    token（仓库内 settings.json 可提交）上的 O(n²) 切片。ADS 形态
-    ``...\\alice@corp\\out.txt:stream`` 因 host 后是分隔符而非 ``:`` 不命中；**同一段内**的
-    ``alice@corp:stream`` 与 scp-like 结构不可区分，fail-closed（已知边界，见 CHANGELOG）。
-    """
-    return any(_SCP_LIKE_DETECT_RE.match(segment) for segment in re.split(r"[/\\]", text))
-
-
 def _sanitize_windows_path_value(raw: str) -> str:
     """
     Windows 路径值的展示值（#313）：先挡 scp-like 凭据（去掉盘符后逐解码形态、逐分隔符后缀判，
@@ -421,9 +334,10 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
     """
     漏斗输出是否仍含 userinfo 形态（#313）/ Residual userinfo check on funnel output.
 
-    URL token 拆成 **authority** 与 **path/rest** 分别判：:func:`_has_userinfo_shape` 会把 scheme 冒号
-    当 userinfo 冒号——整条判会把 ``file:///home/alice@corp/repo.git`` / ``.../repo@2.git`` 这类
-    「path 里的普通 ``@``」误占位（散文漏斗自身约定保留它们）。
+    URL token 拆成 **authority** 与 **path/rest** 分别判（判据为 :func:`_has_credential_shape`：
+    userinfo **或** scp-like）：:func:`_has_userinfo_shape` 会把 scheme 冒号当 userinfo 冒号——整条判
+    会把 ``file:///home/alice@corp/repo.git`` / ``.../repo@2.git`` 这类「path 里的普通 ``@``」误占位
+    （散文漏斗自身约定保留它们）。
 
     跨段 userinfo 单独补判（46e13d9 整段判会占位，拆分后若不复核即回归）：
 
@@ -433,7 +347,7 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
        只用 shown 会漏 ``https://alice%3Ahunter2?x=@evil.com``。
     """
     if "://" not in shown:
-        return _decode_chain_has_userinfo(shown)
+        return _decode_chain_any(shown, _has_credential_shape)
     _, remainder = shown.split("://", 1)
     cut = len(remainder)
     for marker in ("/", "?", "#"):
@@ -441,7 +355,7 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
         if 0 <= pos < cut:
             cut = pos
     authority, rest = remainder[:cut], remainder[cut:]
-    if _decode_chain_has_userinfo(authority) or _decode_chain_has_userinfo(rest):
+    if _decode_chain_any(authority, _has_credential_shape) or _decode_chain_any(rest, _has_credential_shape):
         return True
     portless = re.sub(r":\d+$", "", authority)
     # 真 IPv6 字面量（`ipaddress` 校验，支持 `%` scope id）的冒号是结构分隔符，不是 userinfo 分隔符
@@ -464,7 +378,7 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
             if 0 <= pos < raw_cut:
                 raw_cut = pos
         raw_rest = raw_remainder[raw_cut:]
-    return _decode_chain_any(raw_rest, lambda form: "@" in form)
+    return _decode_chain_any(raw_rest, lambda form: "@" in form or _has_credential_shape(form))
 
 
 def _sanitize_reason_token(token: str) -> str:
@@ -494,17 +408,22 @@ def sanitize_settings_reason(reason: str) -> str:
     """
     settings 校验 ``reason`` 的诊断展示值（#313）/ Display-safe settings validation reason.
 
-    逐空白 token 经 :func:`_sanitize_reason_token`（散文漏斗 + 名字轴同源 decode-chain 判据；
-    drive 路径 token 走路径轴以保可读）。只替换命中的 token，位置 / 字段 / 文案上下文保留；分隔符
-    原样保留（``re.split`` 捕获组），故多空格不会被折叠。
+    按 :data:`_REASON_SPAN_RE` 扫描 token：引号包裹的 repr 值（可含空白）整体成一个 token，其余按空白切
+    ——``readRoots: ["alice:my pw@corp"]`` 的 reason 因此能把**空白劈开的 userinfo** 无损送进判据。
+    逐 token 经 :func:`_sanitize_reason_token`（散文漏斗 + 名字轴同源 decode-chain 判据；drive 路径
+    token 走路径轴以保可读）。只替换命中的 token，位置 / 字段 / 文案上下文与分隔符保留（多空格不折叠）。
 
-    已知边界（与既有散文口径一致，另案）：被空白劈开的 userinfo（``alice:my pw@corp``）不在覆盖范围；
-    解码轮数上界同 :data:`~a2c_smcp.utils.git_url._MAX_CREDENTIAL_DECODE_ROUNDS`。
+    已知边界：解码轮数上界同 :data:`~a2c_smcp.utils.git_url._MAX_CREDENTIAL_DECODE_ROUNDS`（轮数耗尽且
+    终态仍含残留 ``%`` 时 fail-closed）。
     """
-    parts = _WHITESPACE_SPLIT_RE.split(reason)
-    for index, token in enumerate(parts):
-        if token and not token.isspace():
-            parts[index] = _sanitize_reason_token(token)
+    parts: list[str] = []
+    pos = 0
+    for match in _REASON_SPAN_RE.finditer(reason):
+        if match.start() > pos:
+            parts.append(reason[pos:match.start()])  # token 间空白（含换行）原样保留，最终统一 scrub
+        parts.append(_sanitize_reason_token(match.group(0)))
+        pos = match.end()
+    parts.append(reason[pos:])
     # 分隔符本身也要过诊断面清洗：换行 / 制表符（Cc）→ 空格，Cf 族 → 空格；普通空格保留（多空格不折叠）。
     return scrub_diagnostic_chars("".join(parts))
 

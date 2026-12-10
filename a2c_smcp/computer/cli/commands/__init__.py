@@ -251,7 +251,9 @@ def format_settings_errors(errors: Sequence[SettingsValidationError]) -> list[st
     **#304 item 1：``enabledPlugins`` 的 map key 同样在此脱敏**（非法键与值非 bool 两处错误共用
     ``enabledPlugins.<key>`` 形状）——**整值**当单一不可信名字过同一名字漏斗（用户 2026-11-23 裁决：
     不拆分、不改「含 ``:`` 即遮」）；干净非法键（``Bad_Name@mp`` / ``alice@corp@mp``）仍逐字可读。
-    其余非 marketplace 子树仍原样保留（不扩面）。
+    **#313 起 ``reason`` 全字段走 reason 轴**（``sanitize_settings_reason``：散文漏斗 + decode-chain
+    userinfo/scp-like 判据，含空白劈开与 >10 层编码；非 marketplace 子树不再原样透传）；``field`` 的
+    脱敏仍只覆盖 ``enabledPlugins`` 与 marketplace 两族（其余字段是校验器拼的静态点路径）。
     **``escape()`` 也不在此层做**：本函数只负责「脱敏 + 拼行」，呈现统一交给
     :func:`emit_settings_errors`（#310 单一出口），避免双重转义——新增 sink 请调它，不要自己再写循环。
     Marketplace declaration errors are redacted here, mirroring rust's ``format_settings_errors``;
