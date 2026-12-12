@@ -4,6 +4,7 @@
 # @Author  : JQQ
 # @Email   : jqq1716@gmail.com
 # @Software: PyCharm
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import httpx
@@ -28,27 +29,39 @@ def client_factory(
     message_handler: MessageHandlerFnT | None = None,
     oauth_coordinator: "OAuthCoordinator | None" = None,
     httpx_transport: httpx.AsyncBaseTransport | None = None,
+    state_change_callback: Callable[[str, str], None | Awaitable[None]] | None = None,
 ) -> BaseMCPClient:
     """根据配置创建客户端/Create client based on config.
 
     ``oauth_coordinator``（#179）：仅 Streamable HTTP 客户端消费——注入后
     httpx auth 由 OAuthClientProvider 接管（bounded connect / 交互式 flow）。
     ``httpx_transport``：仅测试/诊断注入（#133 接缝），生产路径不传。
+    ``state_change_callback``（#317）：透传给四种 client 的状态机回调（source→dest），
+    manager 用它把 keepalive 死亡（dest=error）转成按 source 的孤儿标记。
     """
     # 根据实际配置创建不同类型的客户端/Create different types of clients based on the actual configuration
     client: BaseMCPClient
     handshake_timeout: float | None
     match config:
         case StdioServerConfig():
-            client = StdioMCPClient(config.server_parameters, message_handler=message_handler)
+            client = StdioMCPClient(
+                config.server_parameters,
+                state_change_callback=state_change_callback,
+                message_handler=message_handler,
+            )
             # #247：npx/uvx 首次冷启动需下载 + 启动，30s 会误杀；120s 留余量且仍能收敛死锁。
             handshake_timeout = STDIO_CONNECT_HANDSHAKE_TIMEOUT
         case SseServerConfig():
-            client = SseMCPClient(config.server_parameters, message_handler=message_handler)
+            client = SseMCPClient(
+                config.server_parameters,
+                state_change_callback=state_change_callback,
+                message_handler=message_handler,
+            )
             handshake_timeout = _CONNECT_HANDSHAKE_TIMEOUT
         case StreamableHttpServerConfig():
             client = HttpMCPClient(
                 config.server_parameters,
+                state_change_callback=state_change_callback,
                 message_handler=message_handler,
                 oauth_coordinator=oauth_coordinator,
                 httpx_transport=httpx_transport,

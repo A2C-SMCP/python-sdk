@@ -81,6 +81,7 @@ from a2c_smcp.utils.office import (
 from a2c_smcp.utils.reconnect import (
     adisconnect_aborting_reconnect,
     forget_finished_reconnect_task,
+    normalize_loop_external_error,
     translate_reconnect_attempt_error,
 )
 
@@ -193,6 +194,11 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
         清入房意图），ERROR 日志可感。首连 / 宿主手工连接的行为不变（4008 仍由 :meth:`connect_to_server`
         还原为 ``ProtocolVersionError``）。
         Inside socketio's reconnect loop a 4008 aborts reconnection instead of retrying forever.
+        #316 补充：重连循环内**传输层异常族**（provider 在 ``connect()`` 内求值可抛 ``TimeoutError`` /
+        ``httpx`` 等）同样规整为 ``ConnectionError`` 让重试继续（次数受 ``reconnection_attempts`` 控制，
+        缺省 0 = 不限）；首连 / 宿主手工连接与编程错误原样透传（``RuntimeError`` 走既有 HANDSHAKE 分支）。
+        #316: transport-family errors raised inside the reconnect loop are normalized to
+        retryable ``ConnectionError``; first connects and programming errors propagate raw.
         """
         # 残留的「已结束重连任务」会让本次连接之后的掉线永不自动重连（见 forget_finished_reconnect_task）
         forget_finished_reconnect_task(self)
@@ -201,6 +207,17 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
         except HANDSHAKE_CONNECT_ERRORS as e:
             loop_error = translate_reconnect_attempt_error(self, e, logger)
             if loop_error is None or loop_error is e:
+                raise
+            raise loop_error from e
+        except Exception as e:  # noqa: BLE001 - 仅规整**重连循环内的传输层异常**；其余原样透传
+            # #316：provider 的 ``get_connection_headers`` 等**在 connect() 内求值**的回调可能抛出传输层
+            # 异常（``TimeoutError`` / ``httpx.ConnectError`` / ``requests.exceptions.ConnectionError`` 等）。
+            # 上游重连循环只吞 ``ConnectionError`` / ``ValueError``，漏网会杀死重连任务、``__disconnect_final``
+            # 不触发 ⇒ 客户端永久失联。故仅对**重连循环内的传输族异常**规整为 ``ConnectionError`` 让重试
+            # 继续（helper 内留 sanitized WARNING）；首连 / 宿主手工连接、以及非传输族编程错误（``TypeError``
+            # 等）一律原样逃出——可见优于无限静默重试。/ Transport-family errors only, loop only; keep bugs loud.
+            loop_error = normalize_loop_external_error(self, e, logger)
+            if loop_error is None:
                 raise
             raise loop_error from e
 
@@ -238,7 +255,13 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
                 Namespace; fall back to the instance namespace if omitted. When a new
                 value is provided explicitly, the instance namespace is updated and event
                 handlers are re-registered so that subscriptions bind to the right namespace.
-            **kwargs: 连接参数 / Connection parameters
+            **kwargs: 连接参数 / Connection parameters。
+                其中 ``auth`` / ``headers`` 默认由 provider 的 bound method 提供，由 python-socketio 在每次
+                建链 / connect 尝试时求值（#316；token 轮换后可自动刷新）。显式传入会**覆盖** provider
+                （provider 对应方法不再被调用），但显式值是**一次性静态值**，会被 socketio 缓存并在自动重连时
+                原样复用——需要轮换凭据时不要用显式值。
+                ``auth`` / ``headers`` default to the provider bound methods (re-evaluated per attempt, #316);
+                explicit values override the provider and are static (reused on every auto-reconnect).
         """
         # 若显式指定命名空间且与实例当前值不同，则更新并重新注册事件处理器
         # If explicit namespace differs from instance, update and re-register handlers
@@ -246,20 +269,24 @@ class AsyncSMCPAgentClient(AsyncClient, BaseAgentClient):
             self._namespace = namespace
             self.register_event_handlers()
 
-        # 获取认证信息
-        # Get authentication info
-        auth_data = self.auth_provider.get_connection_auth()
-        headers = self.auth_provider.get_connection_headers()
-
         # 协议 MUST：自动从 PROTOCOL_VERSION 常量拼接 a2c_version（保留调用方既有 query）
         # Protocol MUST: auto-append a2c_version from the PROTOCOL_VERSION constant (preserving caller query)
         handshake_url = build_handshake_url(url, PROTOCOL_VERSION)
 
         # 合并连接参数；transports 默认 polling 优先以保 4008 HTTP body 可读（调用方可覆盖）
         # Merge connect params; default transports polling-first so the 4008 HTTP body is readable (caller may override)
+        #
+        # #316：``auth`` / ``headers`` 传 **provider bound method**（callable），由 python-socketio 在
+        # **每次建链 / connect 尝试时**求值——旧行为在此一次性求值静态 dict，自动重连会原样复用
+        # 过期凭据（token TTL 到期后持续 ``auth_failed`` → namespace 未连上 → ``BadNamespaceError``）。
+        # 求值时机（协议/SDK 契约）：``headers`` 每次 ``connect()`` 起点；``auth`` 每次成功建立
+        # Engine.IO 连接（namespace CONNECT 之前）；未建链的尝试不调用 provider。
+        # provider 异常在连接期原生透传（不在此急切调用）。``**kwargs`` 保持末尾：调用方显式传
+        # ``auth=`` / ``headers=`` 时**覆盖** bound method（此时 provider 不再被调用——行为变化，见文档）。
+        # #316: pass the provider bound methods so socketio re-evaluates them on every attempt.
         connect_kwargs = {
-            "auth": auth_data,
-            "headers": headers,
+            "auth": self.auth_provider.get_connection_auth,
+            "headers": self.auth_provider.get_connection_headers,
             "namespaces": [self._namespace],
             "transports": DEFAULT_HANDSHAKE_TRANSPORTS,
             **kwargs,

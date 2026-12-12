@@ -218,9 +218,96 @@ blob_handle = base64url( msgpack({
 ### 5.1 接入点 `a2c_smcp/computer/computer.py`
 
 - 持有 `SkillRegistry`（仿持有 `mcp_manager`，`computer.py:98`）。
-- 扩展 `_on_manager_change`（`computer.py:187-257`，现仅 `window://`）：**并行**新增 `skill://` 分支——`ResourceListChanged` 重枚举 `skill://` 集合、`ResourceUpdated(skill://)` 重物化该 SKILL → 增量物化 → `emit_update_skills`。仿 `_acollect_window_uris`（`:259-271`）新增 `_acollect_skill_refs` 缓存对比（集合相同跳过，仅 DEBUG）。
+- 扩展 `_on_manager_change`（`computer.py:187-257`，现仅 `window://`）：**并行**新增 `skill://` 分支——`ResourceListChanged` 重物化 mcp 源、`ResourceUpdated(skill://)` 重物化该 SKILL → 增量物化 → `emit_update_skills`。（#323 起：`ResourceListChanged` 只作失效提示，**无条件全量重刷**；不再维护 `_skills_cache` / `_acollect_skill_refs` 集合缓存与比较——全局 URI 并集是 source-blind 的；wire 通知由 `_settle_skill_refresh_notifications` 按 registry 真实变化 / eager 首装 / 惰性首装超时补发门控。）
 - 新增 marketplace/user 源本地探测（启动 reconcile + 显式 refresh 入口；机制 SDK 自决，与 `window://` 探测同构）。**`user` 源探测含全部登记工作目录的 `<workdir>/.tfrobot/skills/` watcher**（能力发现层、全局并集、不随 active workdir 切换；见 §2.1 注与 CLI-UX §5.0/§5.1）。
 - 委托方法 `get_skills` / `get_skill` / `get_blob`（仿 `get_resources` 委托 `manager`，但委托 `SkillRegistry`/`staging`/`sandbox`）。
+
+**mcp 源生命周期发现（#317 / rust-sdk#308，v0.5.2）**：
+
+- **触发集**：首次连接（commit 成功）、显式 `start`/`restart`、断开后宿主再次 `start`/`restart`，
+  以及首次 `client:get_skills`。`manager` 在 client **提交活跃之后**发同步 `started`；`stop`/`remove`
+  与 keepalive 收敛 `error` 发 `stopped`/`unavailable`。Python 无 MCP 传输层自动重连，不在此实现。
+- **刷新单飞**：Computer 持一把 `asyncio.Lock` + pending（None = 全量），后台一次性 drain-to-idle
+  任务消费；`started`/通知只标脏，**绝不在 MCP 接收循环内 await 枚举**。
+- **移除 ≠ 孤儿（skill.md §5 最终语义）**：`manager.enumerate_skill_resources` 的 `OK` 是**唯一**
+  权威（成功完成的全量列表）；该列表中缺席的技能 → `unregister`（含已孤儿条目；重连不恢复，必须
+  重新出现在成功列表才重装）。`UNSUPPORTED_CAPABILITY`（未声明 resources）与
+  `CLIENT_UNAVAILABLE`/`ENUMERATION_ERROR`（含单 source 超时与翻页上限）**均不是成功列表** →
+  保留既有 refs，不移除、不标孤儿，`get_skill` 仍成功。孤儿只能由**确认断开**触发
+  （stop / keepalive-transport close / remove 停摘段），**去抖窗口 0ms（确认断开即标记）**；重连
+  成功枚举且仍声明 → 恢复。未出现在枚举快照的来源不构成移除/孤儿依据（无全量兜底）。
+  单技能物化失败经 `failed_uris` 保留旧 ref；mcp 源物化为 `临时目录 → 原子换入`，失败不删除旧包，
+  并在下次刷新时自愈两段 rename 的崩溃残留；单子资源读取设 30s 上限（不永久占住刷新锁）。
+- **通知**：移除/变更 → 轮末 `mark_dirty`（300ms debouncer）→ `server:update_skills`；
+  **eager 首装成功无条件通知**（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不
+  扰动 prompt）；**lazy 超时**的完成轮无论是否变化均补发。
+- **惰性退避**：同一 client 已枚举失败（`ENUMERATION_ERROR`/能力缺失）的来源在冷却期（30s）内
+  不参与惰性重试（避免永久坏源让每次 `get_skills` 吃满超时），冷却到期后允许再试；
+  lifecycle/通知触发的后台轮次不受此限。
+- **stdio 传输死亡**：stdio read stream 带 EOF/关闭 tap（`_EOFWatchReceiveStream`）——子进程被 kill/退出时
+  置传输死标记（`is_session_usable` 立即为假）并驱动既有收敛到 `error`；`astart` 对在册死 client
+  出册 + 幂等 `unavailable`（标孤儿）后重建。URI 集合比较以 **Registry 实时活跃投影**为准，每轮刷新
+  同步缓存（移除后同 client 重新声明可重装）。
+- **代际守卫**：枚举快照 `(client, active_client_generations)`；每个来源物化前与注册前复核，
+  失配丢弃（stop/restart 后不复活）。`boot_up` 重置 discovered/pending/stopped；跨 manager 换代
+  不复用旧 token。`attach_mcp_manager` 解绑旧 manager callback（关闭归宿主）并解析 SKILL Home。
+- **停机**：`shutdown` 置 stopped 并取消刷新任务；停机后回调只标孤儿，不 emit、不再调度。
+- **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁**不做**（单写者
+  假设；registry/事件/任务按 Computer 实例隔离，共享同一 manager 不支持）。同实例 `shutdown` 后再次
+  `boot_up` 的复用沿用既有 debouncer 语义（`shutdown` 已永久关闭 emit；registry 更新仍生效但不广播），
+  需要完整复用请重新构造 `Computer`。
+
+**公共结构化刷新 API（#317 B，v0.5.2）**：
+
+- **入口**：`Computer.arefresh_mcp_skills()`（全量）/ `Computer.arefresh_mcp_skills_for(bundle_id)`（定向），
+  返回 `SkillRefreshResult`；类型在 `skills/refresh.py`（leaf），经 `a2c_smcp.computer` /
+  `a2c_smcp.computer.skills` 导出。仅 `mcp:` 源；与后台刷新共用 `_skill_refresh_lock`（串行），不改
+  user/marketplace，不加隐藏超时（宿主可 `asyncio.wait_for`）。
+- **整体状态**：`SUCCESS` / `SUCCESS_EMPTY` / `PARTIAL_SUCCESS` / `ALL_SERVERS_FAILED` / `UNAVAILABLE` /
+  `SUPERSEDED`。推导（与 rust-sdk #311 同序，纯函数 `derive_status`）：
+
+  | 条件（按优先级） | 状态 |
+  |---|---|
+  | completed = 0 ∧ failed = 0 ∧ superseded = 0 | 活跃集合空 → `SUCCESS_EMPTY`；否则 `SUPERSEDED` |
+  | completed = 0 ∧ superseded > 0 | `SUPERSEDED` |
+  | completed = 0 ∧ failed > 0 | `ALL_SERVERS_FAILED` |
+  | 有失败 / 过期 / 物化失败 | `PARTIAL_SUCCESS` |
+  | 活跃集合空 | `SUCCESS_EMPTY` |
+  | 其余 | `SUCCESS` |
+
+  `completed` = `SUCCESS` + `NO_RESOURCES_CAPABILITY`（能力缺失 = 该通道无技能，不是刷新失败）；
+  `failed` = 枚举失败（`ENUMERATION_ERROR`）**或已尝试但会话不可用（`CLIENT_UNAVAILABLE`）**；`INACTIVE`
+  不参与成功/失败计数。停机 / manager / SKILL Home
+  未就绪 / **语法非法** bundle_id → `UNAVAILABLE`（`error` 经统一脱敏+截断）。语法合法但未配置/未激活的
+  id → `INACTIVE` + `SUCCESS_EMPTY`（对齐 rust scoped 分支；宿主应以 inventory 校验 id，勿把未知 id 展示成
+  「刷新成功」）。
+- **per-server 明细**（`SkillServerRefresh`）：`SUCCESS(resources=N)`（N = 枚举到的 `skill://` 条数，含子资源）/
+  `NO_RESOURCES_CAPABILITY` / `INACTIVE` / `FAILED(message)` / `SUPERSEDED`；`skills_registered` 取 staging
+  语义（刷新成功即列入，含无变化 update；真实变化看 `registry_changed`）、`skills_removed`（成功全量列表
+  缺席 → unregister）、`skills_orphaned`（确认断开翻转为孤儿）、`materialization_failures`（bundle/URI/短因由）。
+  **`CLIENT_UNAVAILABLE`（已尝试但会话不可用）映射 `FAILED`**（对齐 rust；不与「未尝试」混淆、不让整体
+  误报成功）；`INACTIVE` 行只由 scoped 确认不可用早退与全量未尝试的 known source（rust `known_sources`）构造。
+- **定向不可用**：bundle 无可用 client → 不枚举、按精确 source 标孤儿（文件保留）并清该源 discovered/
+  failed/force/lazy-notify 状态；报告 `INACTIVE` + `SUCCESS_EMPTY`（对齐 rust scoped 分支）。无翻转的
+  重复调用 `registry_changed=False`，不重复发通知。
+- **代际 / 并发**：`_guard` 复核 `(client, generation)` 与 manager 身份；staging 拒绝的 source 与轮后
+  guard 失配的 source → `SUPERSEDED`（不注册、不复活、不删旧包）；`attach_mcp_manager` 换代后整轮报告
+  `SUPERSEDED`。两个公共调用串行（enumerate 最大并发 1）；取消释放锁、已提交部分保留，下一轮收敛。
+- **异常 / 降级**：整轮异常（非 `CancelledError`）→ 本轮有显式变更（含**孤儿→活跃恢复**）则
+  `PARTIAL_SUCCESS`，否则 `ALL_SERVERS_FAILED`（manager 已换代 → `SUPERSEDED`）；恢复也是集合变化，
+  必须计入 `registry_changed` 以补发 `server:update_skills`。`error` 走 `sanitize_refresh_message`
+  （脱敏 + 统一上限截断），错误日志按 #263 先脱敏再附净化 traceback。异常路径的**注册/恢复**字段用
+  轮前/轮后快照差分补（staging 中途异常时没有 staging 结果），**移除/孤儿**只认本轮显式记账——并发
+  生命周期回调的翻转不归因给这次刷新。旧式 duck-typed manager（无详细枚举面）用 staging 的
+  `registered_by_source` / `failed_by_source` 合成 per-source 行：物化失败报 `PARTIAL_SUCCESS`，无失败
+  时按活跃集合报 `SUCCESS` / `SUCCESS_EMPTY`，绝不误报 `SUPERSEDED`。
+- **可用性探针边界**：`has_usable_client` 无该面 / 返回 awaitable（第三方 async 探针）→ 不可同步判定
+  （`None`）；探针**抛异常**与「无该面」分开处理——生命周期回调保守跳过孤儿标记（记录警告），对外报告
+  仍只在明确 `False` 时判 INACTIVE/孤儿。
+- **与后台 pending 的关系**：公共轮只结算本轮注册表变更，不吞并调用前已置脏的 lifecycle pending；
+  公共轮后可能再枚举一次（单飞保证不并发，通知经去抖合并，无重复 wire）。
+- **与 rust #311 的差异**：状态口径一致；**行为**差异在 A——Python 对能力缺失保留既有 refs（协议
+  @be080ac），rust #311 仍按「权威空集」移除。B 不改变 A 的移除/保留/孤儿权威规则。
 
 ### 5.2 mcp: 源枚举 `a2c_smcp/computer/mcp_clients/manager.py`
 

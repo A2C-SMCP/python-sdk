@@ -27,13 +27,15 @@ All classes and methods use Google style docstrings (bilingual: Chinese and Engl
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import threading
+import traceback
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -97,6 +99,11 @@ from a2c_smcp.computer.mcp_clients.oauth_types import (
     OAuthFlowOutcome,
     OAuthStatus,
 )
+from a2c_smcp.computer.mcp_clients.skill_enumeration import (
+    ClientLifecycleEvent,
+    SkillEnumerationStatus,
+    SkillResourceEnumeration,
+)
 from a2c_smcp.computer.settings.installer import migrate_legacy_installs
 from a2c_smcp.computer.settings.mcp_config import (
     MCP_CONFIG_FILENAME,
@@ -135,18 +142,33 @@ from a2c_smcp.computer.skills import (
     SkillResourceView,
     ensure_skill_home,
     resolve_skill_view,
-    stage_mcp_skills,
     stage_user_skills,
     user_dropin_root,
 )
+from a2c_smcp.computer.skills.refresh import (
+    SkillMaterializationFailure,
+    SkillRefreshResult,
+    SkillRefreshScope,
+    SkillRefreshStatus,
+    SkillServerOutcome,
+    SkillServerOutcomeKind,
+    SkillServerRefresh,
+    build_report,
+    sanitize_refresh_message,
+    server_outcome_from_enumeration,
+    truncate_refresh_message,
+    unavailable_result,
+)
+from a2c_smcp.computer.skills.staging import StageMcpSkillsResult, stage_mcp_skills_ex
 from a2c_smcp.computer.types import ToolCallRecord
 from a2c_smcp.smcp import A2CSkillRef, Desktop, SMCPTool
 from a2c_smcp.types import AttributeValue
-from a2c_smcp.utils.bundle_id import resolve_bundle_id
+from a2c_smcp.utils.bundle_id import is_valid_bundle_id, resolve_bundle_id
 from a2c_smcp.utils.cancellation import restores_cancellation
 from a2c_smcp.utils.diagnostics import exception_text
 from a2c_smcp.utils.env import env_truthy
 from a2c_smcp.utils.env_segment import raise_on_env_name_collisions
+from a2c_smcp.utils.git_url import redact_git_urls_in_text, sanitize_text_for_diagnostics
 from a2c_smcp.utils.logger import get_logger, truncate
 from a2c_smcp.utils.window_uri import is_window_uri
 
@@ -155,6 +177,29 @@ logger = get_logger("computer")
 # v0.2.1 SKILL 资源 URI scheme 前缀（与 manager.list_skill_resources 过滤一致）
 # v0.2.1 SKILL resource URI scheme prefix (consistent with manager.list_skill_resources filter)
 _SKILL_URI_PREFIX = "skill://"
+
+# #317：client:get_skills 惰性发现的有界等待。Agent 侧默认 20s（agent/client.py），服务端对
+# 非 tool_call 不显式传 timeout（python-socketio 默认 60s）——15s 留出往返余量。
+_GET_SKILLS_DISCOVERY_TIMEOUT = 15.0
+# #317：同一 client 枚举失败后的惰性重试冷却（永久坏源不得让每次 get_skills 都吃满超时；
+# 冷却到期后允许再试一次，lifecycle/通知触发的后台轮次不受此限）。
+_SKILL_FAILED_RETRY_COOLDOWN = 30.0
+
+
+@dataclass(frozen=True)
+class _SkillRefreshOutcome:
+    """一轮 mcp 源刷新的内部结果。"""
+
+    registered: list[str]
+    changed: bool
+    # 需发 ``server:update_skills``（changed 或 eager 成功强制通知）；与 changed 分离是因为
+    # skill.md §5 要求「连接后的 eager 首装成功」即使集合未变也通知。
+    notify: bool = False
+    # 本轮实际尝试枚举的来源（含失败）——lazy 超时补发按「被超时轮次覆盖」结算，不误清。
+    covered: set[str] = field(default_factory=set)
+    # #317 B：公共刷新路径的结构化报告；后台/内部轮次为 None（不承担构建开销）。
+    report: SkillRefreshResult | None = None
+
 
 if TYPE_CHECKING:
     # 仅用于类型检查，避免运行时引入依赖/循环引用
@@ -349,14 +394,16 @@ class Computer(BaseComputer[PromptSession]):
         self._tool_refresh_task: asyncio.Task[None] | None = None
         self._tool_refresh_dirty: bool = False
         # #210：资源刷新后台任务句柄 + **按动作**分设的三个脏位。三条路径都含对**同一 MCP 会话**的真实 RPC
-        # （list_windows / list_skill_resources / read_resource），同样不得在接收循环内联执行。
+        # （list_windows / enumerate_skill_resources（旧式回退 list_skill_resources） / read_resource），
+        # 同样不得在接收循环内联执行。
         #   ① ``_windows_list_dirty``   ：window:// 集合比对 → 变则 emit 桌面刷新
-        #   ② ``_skills_list_dirty``    ：skill:// 集合比对 → 变则重物化 + 提交 ``_skills_cache`` + 标脏去抖器
-        #   ③ ``_skills_content_dirty`` ：skill 内容级更新 → **无条件**重物化 + 标脏去抖器（**不比对、不提交缓存**）
-        # ② 与 ③ **不可合并**：``resources/updated`` 存在的意义正是「URI 集合不变、内容变了」，共用一位会让
-        # 比对把内容级更新挡掉 → Registry 永远停在旧内容（静默丢更新）。
-        # Resource-refresh background task handle + per-**action** dirty flags (#210); ② compares the
-        # resource set while ③ must not, so they cannot share a single flag.
+        #   ② ``_skills_list_dirty``    ：skill:// 列表通知 → **无条件**全量重刷；wire 通知只认刷新结果的
+        #      真实变化（``outcome.notify``），本路径不得额外 mark_dirty（#323）
+        #   ③ ``_skills_content_dirty`` ：skill 内容级更新 → **无条件**重物化 + 无条件标脏去抖器
+        # ② 与 ③ **不可合并**：③ 必须无条件通知（内容更新没有「集合变化」可比），② 的通知只由 registry
+        # 真实变化决定；共用一位会让其中一种通知语义漂移（#323 起两者都无条件重刷，分设只为通知语义）。
+        # Resource-refresh background task handle + per-**action** dirty flags (#210); since #323 both ② and
+        # ③ restage unconditionally, but keep distinct flags for their notification semantics.
         self._resource_refresh_task: asyncio.Task[None] | None = None
         self._windows_list_dirty: bool = False
         self._skills_list_dirty: bool = False
@@ -401,12 +448,31 @@ class Computer(BaseComputer[PromptSession]):
         self._windows_cache: set[str] = set()
 
         # v0.2.1 SKILL 子系统 / v0.2.1 SKILL subsystem（设计 §5.1，#66）
-        # 持有 name → A2CSkillRef 物化索引；SKILL Home 于 boot_up 解析落盘；skill:// 缓存仿窗口缓存。
-        # Hold the materialized Registry; SKILL Home resolved at boot_up; skill:// cache mirrors windows cache.
+        # 持有 name → A2CSkillRef 物化索引；SKILL Home 于 boot_up 解析落盘；mcp 源物化结果以 Registry
+        # 为唯一真值（#323 起不再维护 URI 集合镜像缓存）。
+        # Hold the materialized Registry; SKILL Home resolved at boot_up; Registry is the single source of truth.
         self._skill_registry: SkillRegistry = SkillRegistry()
         self._skill_home_override: Path | None = skill_home
         self._skill_home: Path | None = None
-        self._skills_cache: set[str] = set()
+
+        # #317：mcp 源生命周期发现 / mcp-source lifecycle discovery
+        # - 单飞锁 + pending（None = 全量）+ 一次性 drain-to-idle 任务；
+        # - discovered token 记 (client, generation)，跨 manager 换代不复用（gen=1 碰撞安全）；
+        # - stopped 闸断停机后的调度与 emit（孤儿标记保留）。
+        self._skill_refresh_lock: asyncio.Lock = asyncio.Lock()
+        self._skill_refresh_pending: set[str] | None = set()
+        self._skill_refresh_inflight: set[str] | None = set()
+        self._skill_refresh_task: asyncio.Task[None] | None = None
+        self._skill_discovered_tokens: dict[str, tuple[object, int]] = {}
+        # 失败记录（ENUMERATION_ERROR）：``bid -> ((client, generation), failed_at)``。惰性 get_skills 在
+        # 冷却期内不对「同一 client 已失败」重试（避免吃满超时）；lifecycle/通知触发的后台轮次仍会重试，
+        # 成功后清除。
+        self._skill_refresh_failed_tokens: dict[str, tuple[tuple[object, int], float]] = {}
+        # eager 首装强制通知（skill.md §5：连接后成功枚举即 MUST 发，即使集合未变）。
+        self._skill_force_notify: set[str] = set()
+        # lazy 超时后待补发 notify 的来源集（轮次 covered 命中时才结算并清除）。
+        self._skill_notify_on_complete: set[str] = set()
+        self._skill_refresh_stopped: bool = False
 
         # v0.2.1 事件触发链（S14，#67，设计 §8）：多源 SKILL 变更 → 去抖器标脏 → 缓存失效 + 单次 emit。
         # user 源 DropIn 文件 watcher 递归监控 <home>/user/（#116 起仅 home 单根；workdir 维度已下沉 MCP 服务）。
@@ -828,6 +894,21 @@ class Computer(BaseComputer[PromptSession]):
         的实际启动经 manager materializer 从 raw 重解析；重解析失败（如 Missing input）发生在 ainitialize
         中途 → 回滚已启动 client 后上抛（#173 retry-safe 保持：无残留 manager/task/transport，补值后同实例重试成功）。
         """
+        # #317：重启同一实例时重置技能刷新状态（上一轮的 stopped/pending/discovered/task 不得泄漏）。
+        self._skill_refresh_stopped = False
+        self._skill_refresh_pending = set()
+        self._skill_refresh_inflight = set()
+        self._skill_discovered_tokens.clear()
+        self._skill_refresh_failed_tokens.clear()
+        self._skill_force_notify.clear()
+        self._skill_notify_on_complete.clear()
+        previous_refresh = self._skill_refresh_task
+        self._skill_refresh_task = None
+        if previous_refresh is not None and not previous_refresh.done():
+            previous_refresh.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await previous_refresh
+
         self.mcp_manager = self._new_manager()
         # #165 Gap A：读取 settings 用于嵌入模式下 embed server 的安全层判定。
         # _resolve_declared_settings 不依赖 _skill_home，在 boot 早期安全调用；容错：读不到则空。
@@ -886,10 +967,10 @@ class Computer(BaseComputer[PromptSession]):
             raise
 
         # v0.2.1 SKILL 子系统启动初始化（设计 §5.1，#66）：解析 SKILL Home → 治理启动恢复（#117）→
-        # 物化 mcp 源 skill:// → 填充 Registry → 初始化 skill:// 缓存。失败隔离：记 ERROR、**不**阻断
-        # Computer 启动（skill.md §1.5：SKILL 通道对部分失败健壮）。
+        # 物化 mcp 源 skill:// → 填充 Registry。失败隔离：记 ERROR、**不**阻断 Computer 启动
+        # （skill.md §1.5：SKILL 通道对部分失败健壮）。
         # SKILL subsystem boot init: resolve Home → governance recovery (#117) → materialize mcp-source
-        # skills → seed cache. Failure-isolated: log ERROR, never block Computer boot.
+        # skills into the Registry. Failure-isolated: log ERROR, never block Computer boot.
         try:
             self._skill_home = self._resolve_skill_home()
         except Exception as e:  # pragma: no cover — 防御性兜底
@@ -931,7 +1012,6 @@ class Computer(BaseComputer[PromptSession]):
 
         try:
             await self._restage_mcp_skills()
-            self._skills_cache = await self._acollect_skill_refs()
         except Exception as e:  # pragma: no cover — 防御性兜底，正常路径已在内部各自降级
             logger.error(f"SKILL 子系统启动初始化失败（不阻断 Computer 启动）/ SKILL boot init failed (non-blocking): {e}", exc_info=True)
 
@@ -1009,7 +1089,8 @@ class Computer(BaseComputer[PromptSession]):
                 except Exception as e:  # pragma: no cover
                     logger.error(f"上报桌面刷新失败: {e}")
             elif uri_str.startswith(_SKILL_URI_PREFIX):
-                # #210：重物化含真实 RPC（list_skill_resources + 每子资源 read_resource）→ 后台调度。
+                # #210：重物化含真实 RPC（enumerate_skill_resources（旧式回退 list_skill_resources）
+                # + 每子资源 read_resource）→ 后台调度。
                 # **不比对集合**（内容级更新时 URI 集合不变），故走独立的 content 动作，见 :meth:`_schedule_resource_refresh`。
                 self._schedule_resource_refresh(skills_content=True)
             else:
@@ -1109,17 +1190,19 @@ class Computer(BaseComputer[PromptSession]):
 
         为何必须离开接收循环 / Why it must leave the receive loop: 本调度点由 :meth:`_on_manager_change`
         触发，而该回调在 MCP ``ClientSession`` 接收循环内被**内联** await —— 在那里 await
-        ``list_windows`` / ``list_skill_resources`` / ``read_resource``（均对同一会话）会自阻塞：响应只能由
-        正阻塞的接收循环读取，接收循环永远读不到（#127 会话级重入死锁；#210 实测该 server 永久失能、
-        连通话一并挂起）。
+        ``list_windows`` / ``enumerate_skill_resources``（旧式回退 ``list_skill_resources``） /
+        ``read_resource``（均对同一会话）会自阻塞：响应只能由正阻塞的接收循环读取，接收循环永远读不到
+        （#127 会话级重入死锁；#210 实测该 server 永久失能、连通话一并挂起）。
 
         三个按**动作**分设的开关 / Per-action switches: ``windows_list`` 走 window:// 集合比对、
-        ``skills_list`` 走 skill:// 集合比对、``skills_content`` 走**无条件**重物化。内容级更新
-        （``resources/updated``）的 URI 集合不变，故**不能**复用集合那位 —— 否则比对会把它挡掉。
+        ``skills_list`` 走 skill:// 列表通知的**无条件**全量重刷、``skills_content`` 走**无条件**重物化。
+        #323：list_changed 只是失效提示，不做集合比较（全局 URI 并集是 source-blind 的，会漏掉
+        「另一来源仍持同一 URI」的移除/重装）；技能通知一律由 ``_restage_mcp_skills`` 的
+        ``outcome.notify`` 按 registry 真实变化决定，**不得**在本路径额外标脏。
 
         合并规则 / Coalescing: 已有在途任务时仅置脏位，由在途轮次结算后**补跑一轮**（既不丢通知，也不并发
-        多轮 RPC）；``skills_content`` 在补跑轮里**吃掉** ``skills_list``（无条件重物化 ⊇ 集合路径的效果，
-        唯一代价是 ``_skills_cache`` 本轮不提交 → 下一次集合通知多跑一轮重物化，自愈）。
+        多轮 RPC）；``skills_content`` 与 ``skills_list`` 都触发同一种无条件重刷，同轮同时标脏时内容路径
+        吃掉列表路径即可（补跑轮按最新状态重枚举，不丢最后一次变更）。
         """
         if self._resource_refresh_closed or self.mcp_manager is None:
             logger.debug("MCP 管理器不存在（未 boot/已停机），忽略资源刷新调度")
@@ -1140,7 +1223,8 @@ class Computer(BaseComputer[PromptSession]):
         下一次通知连带重做——持续失败且无新通知时不自旋。
 
         锁不变量 / Lock invariant: 资源路径**刻意**只走 manager 的不取锁 API（``list_windows`` /
-        ``list_skill_resources`` / ``read_resource`` 仅做 ``_active_clients`` 快照），而工具路径走
+        ``enumerate_skill_resources``（旧式回退 ``list_skill_resources``） / ``read_resource`` 仅做
+        ``_active_clients`` 快照），而工具路径走
         ``arefresh_tools``（#222 起：自取 ``tool_refresh_lock`` → 状态锁两段，``list_tools`` 在锁外）、
         ``manager.aclose()`` 取状态锁 —— 两者没有共同的持锁窗口，两个后台任务因此**没有锁边**，可安全并发。
         **禁止**把本方法改走持锁的 manager API：「统一」会让资源 RPC 落进状态锁，正是 #222 刚移除的反模式。
@@ -1158,7 +1242,7 @@ class Computer(BaseComputer[PromptSession]):
                 if skills_content:
                     await self._on_skill_resource_updated()  # ③ 无条件重物化（内容级更新）
                 elif skills_list:
-                    await self._on_resource_list_changed_skills()  # ② 集合比对后再决定
+                    await self._on_resource_list_changed_skills()  # ② 无条件全量重刷（通知由刷新结果门控）
             except Exception as e:
                 logger.error(f"资源刷新失败，本轮跳过: {e}", exc_info=True)
                 # 审查 Y9：脏位在尝试**之前**已清，失败轮的工作若不还回去就永久丢失（下一次通知只会带来它
@@ -1218,31 +1302,27 @@ class Computer(BaseComputer[PromptSession]):
             )
 
     async def _on_resource_list_changed_skills(self) -> None:
-        """skill:// 集合变化 → 重物化 mcp 源 + 孤儿对账 → 去抖器标脏（仿窗口缓存对比）。
+        """skill:// 列表通知 → **无条件**全量重刷 mcp 源；wire 通知由刷新结果门控（#323）。
 
-        集合未变化则仅 DEBUG 跳过（设计 §5.1：``_acollect_skill_refs`` 集合相同跳过）。变化时重物化 mcp 源
-        并 :meth:`SkillEventDebouncer.mark_dirty`——emit 经去抖器与其它源在 300ms 窗口内合并为一次（设计 §8.1）。
-        skill:// set changed → restage mcp source + orphan reconcile → debouncer.mark_dirty; unchanged → DEBUG skip.
+        ``ResourceListChanged`` 只是**失效提示**（skill.md §5/§8.1），不是集合真值来源；移除权威是
+        「成功完成的全量列表」。旧实现用全局 ``skill://`` URI 并集（source-blind、根/子资源口径不一）
+        做短路：两个 server 共享同一 URI 时，单个 source 的移除/重新声明不改变并集 → 不重刷 →
+        陈旧残留或静默缺项。本路径不得再做集合比较。
+
+        ``server:update_skills`` 只由 :meth:`_restage_mcp_skills` 的结算（registry 真实变化 / eager
+        force / lazy 超时补发）触发——正常路径**不得**额外 ``mark_dirty``（否则无变化通知会变成 wire
+        噪声）；异常路径按 registry revision 兜底（与 :meth:`_askill_refresh_loop` 的 🟡7 同口径）。
+        List change is only an invalidation hint: restage unconditionally; the wire notify stays gated by the
+        registry's actual change. No set comparison here — a global URI union is source-blind.
         """
-        try:
-            new_skills = await self._acollect_skill_refs()
-        except Exception as e:  # pragma: no cover
-            logger.error(f"收集 skill:// 资源失败，跳过 SKILL 刷新: {e}", exc_info=True)
-            return
-
-        if new_skills == self._skills_cache:
-            logger.debug("收到 ResourceListChanged 但 skill:// 集合未变化，跳过 SKILL 重物化 / skill:// set unchanged, skip")
-            return
-
-        added = len(new_skills - self._skills_cache)
-        removed = len(self._skills_cache - new_skills)
-        logger.info(f"skill:// 列表发生变化，重物化并标脏 SKILL 更新 | skill:// list changed. added={added}, removed={removed}")
+        revision_before = self._skill_registry.revision
         try:
             await self._restage_mcp_skills()
-            self._skills_cache = new_skills
-            self._skill_debouncer.mark_dirty()
-        except Exception as e:  # pragma: no cover
-            logger.error(f"SKILL 重物化/标脏失败: {e}", exc_info=True)
+        except Exception as e:
+            logger.error(f"SKILL 重物化失败: {e}", exc_info=True)
+            # 异常轮可能已产生**部分** registry 变更（staging 中途异常）→ 补发通知，与后台 loop 同口径。
+            if self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
 
     async def _on_skill_resource_updated(self) -> None:
         """skill:// 资源内容更新 → 重物化 + 去抖器标脏（不比较集合，降低延迟，仿 window ResourceUpdated）。
@@ -1270,57 +1350,903 @@ class Computer(BaseComputer[PromptSession]):
         # 仅保留符合 WindowURI 协议的资源
         return {str(res.uri) for _srv, res in pairs if is_window_uri(str(res.uri))}
 
-    async def _acollect_skill_refs(self) -> set[str]:
-        """
-        收集当前所有 MCP Server 的 ``skill://`` 资源 URI 集合（去重）/ Collect deduplicated skill:// URI set。
-
-        用于 ``ResourceListChanged`` 缓存对比（集合相同跳过重物化，仿 :meth:`_acollect_window_uris`）。
-        ``manager.list_skill_resources`` 已按 ``skill://`` scheme 过滤并完整消费 cursor 翻页。
-
-        Returns:
-            set[str]: skill:// 资源 URI 集合（含子资源——任何变化都触发重物化，缓存对比更敏感）。
-        """
-        if not self.mcp_manager:
-            return set()
-        pairs = await self.mcp_manager.list_skill_resources()
-        return {str(res.uri) for _srv, res in pairs}
-
     async def _restage_mcp_skills(self, bundle_id: str | None = None) -> list[str]:
         """
         物化 mcp 源 ``skill://`` → 注册进 :class:`SkillRegistry` / Materialize & register mcp-source skills。
 
-        全量重物化（``bundle_id is None``）后做孤儿对账：本轮未出现的 mcp 源 SKILL → 标孤儿
-        （从 ``get_skills`` 排除，保留以便 source 回归时恢复）。SKILL Home 未就绪 / 无 manager → 空列表。
-        Full restage reconciles orphans: mcp-source skills absent this run are marked orphaned.
+        #317 / skill.md §5 最终语义：只有**成功完成的全量列表**参与对账——缺席 → **移除**
+        （``unregister``，含已孤儿条目；重连不恢复）；枚举失败/能力缺失 → 保留既有 refs；
+        孤儿只由确认断开触发（不在此处理）。SKILL Home 未就绪 / 无 manager → 空列表。
+
+        #317：方法保持旧签名/调用形状（boot、ResourceListChanged 与既有测试锚点），内部收敛到统一单飞入口
+        ——per-source 权威对账 + 代际守卫 + 枚举失败保留。管理锁由本方法自取。
+        #323：``ResourceListChanged`` 路径每次通知都调用本入口（无集合比较）；wire 通知由
+        :meth:`_settle_skill_refresh_notifications` **统一结算**——``outcome.notify``（registry 真实变化 /
+        eager force）与 lazy 超时补发（§4.4）同一规则，集合未变的轮次不产生 ``server:update_skills``。
+        外部轮（本方法）必须自己结算：惰性等待超时后由本轮回补发，否则 ``_skill_notify_on_complete``
+        永远无人结算（要求该轮覆盖这些来源）。
 
         Args:
-            bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 孤儿对账。
+            bundle_id: 若提供仅重物化该 server（单 server 重枚举）；否则全部活跃 server + 移除对账。
 
         Returns:
             list[str]: 本轮成功注册（或刷新）的 SKILL name 列表。
         """
         if not self.mcp_manager or self._skill_home is None:
             return []
-        registered = await stage_mcp_skills(self.mcp_manager, self._skill_registry, self._skill_home, bundle_id=bundle_id)
-        if bundle_id is None:
-            self._reconcile_orphans(set(registered), lambda s: s.startswith("mcp:"))
-        return registered
+        scopes = {bundle_id} if bundle_id is not None else None
+        outcome = await self._run_skill_refresh(scopes)
+        # 不变量（#323）：从 `_run_skill_refresh` 释放单飞锁到本结算之间**不得引入 await**——等待该锁
+        # 的惰性调用者（`_await_skill_refresh_lock`）依赖「外部轮先结算、其获锁流程后运行」的时序，
+        # 否则 `_skill_notify_on_complete` 的覆盖结算可能晚于等待者返回（见该方法的 docstring）。
+        self._settle_skill_refresh_notifications(outcome)
+        return outcome.registered
 
-    def _reconcile_orphans(self, present_names: set[str], source_pred: Callable[[str], bool]) -> None:
+    async def _run_skill_refresh(
+        self, scopes: set[str] | None, *, want_report: bool = False
+    ) -> "_SkillRefreshOutcome":
+        """取单飞锁 → 登记 inflight → 执行一轮 → 恢复 inflight（唯一锁/代际样板）。
+
+        ``_restage_mcp_skills``（外部/通知路径）与后台 loop 共用本方法，避免两处守卫漂移。
+        ``want_report``（#317 B）仅公共刷新 API 传 True：轮内构建结构化报告并吞掉整轮异常
+        （降级为 PARTIAL_SUCCESS / ALL_SERVERS_FAILED）；内部轮次保持原样抛出，由后台 loop 重排。
         """
-        全量重物化 / 重扫后的孤儿对账（按源谓词限定）/ Orphan reconciliation after a full restage/rescan。
+        async with self._skill_refresh_lock:
+            previous = self._skill_refresh_inflight
+            self._skill_refresh_inflight = scopes
+            try:
+                return await self._arefresh_mcp_skills_locked(scopes, want_report=want_report)
+            finally:
+                self._skill_refresh_inflight = previous
+
+    def _mcp_ref_snapshot(self, scopes: set[str] | None) -> dict[str, tuple[A2CSkillRef, bool]]:
+        """mcp refs 快照（含孤儿；按**精确** source 限定作用域）——#317 B 异常降级报告用。"""
+        sources = None if scopes is None else {f"mcp:{bid}" for bid in scopes}
+        snapshot: dict[str, tuple[A2CSkillRef, bool]] = {}
+        for ref, orphaned in self._skill_registry.all_refs():
+            source = str(ref.get("source", "") or "")
+            if not source.startswith("mcp:"):
+                continue
+            if sources is not None and source not in sources:
+                continue
+            snapshot[str(ref.get("name", ""))] = (ref, orphaned)
+        return snapshot
+
+    def _diff_mcp_snapshots(
+        self,
+        before: Mapping[str, tuple[A2CSkillRef, bool]],
+        after: Mapping[str, tuple[A2CSkillRef, bool]],
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """rust 同款差分（新活跃 / ref 变化且活跃 / 移除 / 活跃→孤儿 / 孤儿→活跃恢复）。
+
+        仅异常降级报告用。``recovered``（孤儿→活跃）单独返回：staging 语义下恢复也算本轮注册，
+        异常路径必须把「技能已重新可见」计入 ``changed``（否则漏发 ``server:update_skills``）。
+        """
+        registered: list[str] = []
+        removed: list[str] = []
+        orphaned: list[str] = []
+        recovered: list[str] = []
+        for name, (ref, is_orphan) in after.items():
+            previous = before.get(name)
+            if previous is None:
+                if not is_orphan:
+                    registered.append(name)
+                continue
+            old_ref, old_orphan = previous
+            if ref != old_ref and not is_orphan:
+                registered.append(name)
+            if is_orphan and not old_orphan:
+                orphaned.append(name)
+            if old_orphan and not is_orphan:
+                recovered.append(name)
+        removed = [name for name in before if name not in after]
+        return sorted(registered), sorted(removed), sorted(orphaned), sorted(recovered)
+
+    def _active_mcp_skill_count(self, scopes: set[str] | None) -> int:
+        """作用域内活跃（非孤儿）mcp refs 数——报告 status 的活跃集合判据。"""
+        sources = None if scopes is None else {f"mcp:{bid}" for bid in scopes}
+        count = 0
+        for ref in self._skill_registry.active_refs():
+            source = str(ref.get("source", "") or "")
+            if source.startswith("mcp:") and (sources is None or source in sources):
+                count += 1
+        return count
+
+    def _probe_usable_client(self, manager: object, bundle_id: str) -> tuple[bool | None, bool]:
+        """探测 manager 的 ``has_usable_client`` 面 / Probe the manager's usability surface.
+
+        Returns:
+            ``(usable, probe_error)``：
+            - ``usable`` True/False：探针给出明确结论；
+            - ``usable`` None：manager **无该面**，或该面是 async（无法同步判定）；
+            - ``probe_error`` True：探针抛异常或是 async 面——与「无该面」分开，调用方须**保守跳过**
+              孤儿标记（不得把探针故障/不可判定当成确认断开）。
+        """
+        checker = getattr(manager, "has_usable_client", None)
+        if not callable(checker):
+            return None, False
+        try:
+            result = checker(bundle_id)
+        except Exception as exc:
+            logger.warning(
+                "has_usable_client probe failed for bundle_id=%r; skip orphan decision: %s",
+                bundle_id,
+                sanitize_refresh_message(exception_text(exc)),
+            )
+            return None, True
+        if inspect.isawaitable(result):
+            # 第三方 manager 的 async 探针：不得 ``bool(coroutine)``（恒真且会留下未 await 警告）。
+            if inspect.iscoroutine(result):
+                result.close()
+            logger.warning(
+                "has_usable_client is async for bundle_id=%r; skip orphan decision", bundle_id
+            )
+            return None, True
+        return bool(result), False
+
+    def _manager_usable_client_state(self, manager: object, bundle_id: str) -> bool | None:
+        """三态可用性探针：True/False；无该面、async 面或探针异常 → None（不得据此判 INACTIVE）。"""
+        usable, _probe_error = self._probe_usable_client(manager, bundle_id)
+        return usable
+
+    async def _arefresh_mcp_skills_locked(
+        self,
+        scopes: set[str] | None,
+        *,
+        listing: SkillResourceEnumeration | None = None,
+        want_report: bool = False,
+    ) -> "_SkillRefreshOutcome":
+        """执行一轮 mcp 源发现/对账（调用方须持 ``_skill_refresh_lock``）。
+
+        - 只有 ``OK``（成功完成的全量列表）参与 present/absent：缺席 → **移除**（unregister，含已孤儿
+          条目）；``UNSUPPORTED_CAPABILITY`` / ``ENUMERATION_ERROR`` / ``CLIENT_UNAVAILABLE`` 均不是
+          成功列表 → **保留**既有 refs。
+        - ``source_guard``：物化前与每个注册前复核「同一 client + 同代 generation + 可用」；失配丢弃。
+        - 失败根（``failed_by_source`` / ``failed_uris``）对应的既有 ref 保留（瞬时物化失败不误删）。
+        - 成功来源记 discovered token；同 client 死亡（token 匹配）的不可用来源标孤儿（兜底漏回调）。
+        - ``want_report``（#317 B）：构建公共结构化报告；scoped 且确认不可用 → 不枚举、标孤儿即返回；
+          整轮异常降级为 PARTIAL_SUCCESS / ALL_SERVERS_FAILED 报告（内部轮次仍抛出）。
+        """
+        manager = self.mcp_manager
+        home = self._skill_home
+        scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
+        scoped_bundle = None if scopes is None else next(iter(scopes), None)
+        if want_report and self._skill_refresh_stopped:
+            return _SkillRefreshOutcome(
+                registered=[],
+                changed=False,
+                report=unavailable_result(scope, bundle_id=scoped_bundle, error="computer is stopped"),
+            )
+        if manager is None or home is None:
+            return _SkillRefreshOutcome(
+                registered=[],
+                changed=False,
+                report=(
+                    unavailable_result(
+                        scope,
+                        bundle_id=scoped_bundle,
+                        error="MCP manager or SKILL home is not ready",
+                    )
+                    if want_report
+                    else None
+                ),
+            )
+        revision_before = self._skill_registry.revision
+        before = self._mcp_ref_snapshot(scopes) if want_report else {}
+        # 本轮显式记账（#317 B）：异常降级路径也复用，避免把并发生命周期回调的翻转误归因给刷新。
+        forced = False
+        superseded_bids: set[str] = set()
+        removed_by_source: dict[str, list[str]] = {}
+        orphaned_by_source: dict[str, list[str]] = {}
+        legacy_orphaned: list[str] = []
+
+        # #317 B：定向刷新一个**确认不可用**的 source → 不枚举，按精确 source 标孤儿（rust 同款）。
+        # 三态探针：旧式 manager 无 has_usable_client 面 → None，退回正常枚举，绝不误孤儿。
+        if (
+            want_report
+            and scopes is not None
+            and len(scopes) == 1
+            and scoped_bundle is not None
+            and self._manager_usable_client_state(manager, scoped_bundle) is False
+        ):
+            flipped = self._orphan_mcp_source(scoped_bundle)
+            self._skill_discovered_tokens.pop(scoped_bundle, None)
+            self._skill_refresh_failed_tokens.pop(scoped_bundle, None)
+            self._skill_force_notify.discard(scoped_bundle)
+            self._skill_notify_on_complete.discard(scoped_bundle)
+            changed = self._skill_registry.revision != revision_before
+            row = SkillServerRefresh(
+                bundle_id=scoped_bundle,
+                outcome=SkillServerOutcome(SkillServerOutcomeKind.INACTIVE),
+                skills_orphaned=tuple(sorted(flipped)),
+            )
+            inactive_report = build_report(
+                scope=scope,
+                bundle_id=scoped_bundle,
+                servers=[row],
+                active_skill_count=self._active_mcp_skill_count(scopes),
+                registry_changed=changed,
+            )
+            return _SkillRefreshOutcome(
+                registered=[], changed=changed, notify=changed, covered=set(), report=inactive_report
+            )
+
+        active_listing: SkillResourceEnumeration | None = None
+        try:
+            if listing is None:
+                if scopes is not None and len(scopes) == 1:
+                    active_listing = await SkillResourceEnumeration.from_manager(manager, next(iter(scopes)))
+                else:
+                    active_listing = await SkillResourceEnumeration.from_manager(manager)
+            else:
+                active_listing = listing
+
+            def _guard(bid: str) -> bool:
+                # manager 换代（attach/boot）→ 本轮所有代际结论作废，不得回写/复活。
+                if self.mcp_manager is not manager:
+                    return False
+                token = active_listing.tokens.get(bid)
+                if token is None:
+                    # 旧式回退 / 未知来源（无 token）：保持旧行为，不做代际判断。
+                    return True
+                return manager.skill_source_token(bid) == token
+
+            result = await stage_mcp_skills_ex(
+                manager, self._skill_registry, home, listing=active_listing, source_guard=_guard
+            )
+
+            if not active_listing.detailed:
+                # 旧式 duck-typed manager：保留传统全量对账（scoped 旧语义 = 不对账）。
+                if scopes is None and self.mcp_manager is manager:
+                    legacy_orphaned = self._reconcile_orphans(
+                        set(result.registered), lambda s: s.startswith("mcp:")
+                    )
+            else:
+                for bid in active_listing.authoritative:
+                    if not _guard(bid):
+                        superseded_bids.add(bid)
+                        continue
+                    present = set(result.registered_by_source.get(bid, ()))
+                    source_prefix = f"mcp:{bid}"
+                    # B：优先用 per-source 失败 URI（同 URI 跨 server 时不误保护）；旧式结果兜底 flat 集合。
+                    failed_uris = {uri for uri, _message in result.failed_by_source.get(bid, ())}
+                    if not result.failed_by_source:
+                        failed_uris = set(result.failed_uris)
+                    if failed_uris:
+                        # 单技能物化失败 → 保留其既有条目（active 或 orphan 皆保留，不误删）。
+                        for ref, _orphaned in self._skill_registry.all_refs():
+                            if (
+                                ref.get("source") == source_prefix
+                                and str(ref.get("uri", "")) in failed_uris
+                            ):
+                                present.add(str(ref.get("name", "")))
+
+                    def _source_pred(source: str, _bid: str = bid) -> bool:
+                        return source == f"mcp:{_bid}"
+
+                    for name in self._skill_registry.all_names_for_source(_source_pred):
+                        if name not in present and self._skill_registry.unregister(name):
+                            # skill.md §5：成功完成的全量列表中缺席 → **移除**（不保留孤儿态；
+                            # 重连不恢复，必须重新出现在成功列表才重装）。含已孤儿条目。
+                            removed_by_source.setdefault(bid, []).append(name)
+                    if bid in self._skill_force_notify:
+                        # eager 首装成功：即使集合未变也 MUST 发 server:update_skills。
+                        forced = True
+                        self._skill_force_notify.discard(bid)
+                for bid, source_state in active_listing.sources.items():
+                    token = active_listing.tokens.get(bid)
+                    if source_state.status is SkillEnumerationStatus.OK:
+                        if token is not None and _guard(bid):
+                            self._skill_discovered_tokens[bid] = token
+                            self._skill_refresh_failed_tokens.pop(bid, None)
+                        else:
+                            self._skill_discovered_tokens.pop(bid, None)
+                            # 无 token（旧式/第三方 detailed manager）不做代际判断：staging 已按
+                            # ``_guard`` 成功注册，不得误报 SUPERSEDED。
+                            if token is not None:
+                                superseded_bids.add(bid)
+                        continue
+                    if source_state.status is SkillEnumerationStatus.CLIENT_UNAVAILABLE:
+                        # 同一 client（快照 token 与 discovered 相同）已不可用且没收到状态回调 → 兜底标孤儿。
+                        self._skill_refresh_failed_tokens.pop(bid, None)
+                        if token is not None and self._skill_discovered_tokens.get(bid) == token:
+                            flipped = self._orphan_mcp_source(bid)
+                            if flipped:
+                                orphaned_by_source.setdefault(bid, []).extend(flipped)
+                        self._skill_discovered_tokens.pop(bid, None)
+                        continue
+                    # UNSUPPORTED_CAPABILITY / ENUMERATION_ERROR：**均不是成功列表** → 保留既有 refs，
+                    # 不移除、不标孤儿（skill.md §5「枚举失败（连接存活）」）。记失败 token 供惰性冷却；
+                    # lifecycle/通知触发的后台轮次仍会重试。
+                    if token is not None:
+                        self._skill_refresh_failed_tokens[bid] = (
+                            token,
+                            asyncio.get_running_loop().time(),
+                        )
+                    self._skill_discovered_tokens.pop(bid, None)
+
+            # #323 fail-closed：staging 在「换入 + 回滚双失败」时已立即 unregister 该 name（不再回到
+            # present 对账），单独并入 removed 记账，保证结构化报告的 skills_removed 不遗漏它。
+            for bid, dropped in result.dropped_by_source.items():
+                removed_by_source.setdefault(bid, []).extend(dropped)
+
+            changed = self._skill_registry.revision != revision_before
+            report: SkillRefreshResult | None = None
+            if want_report:
+                if active_listing.detailed:
+                    report = self._build_mcp_skill_report(
+                        manager=manager,
+                        scopes=scopes,
+                        listing=active_listing,
+                        result=result,
+                        revision_before=revision_before,
+                        superseded_bids=superseded_bids,
+                        removed_by_source=removed_by_source,
+                        orphaned_by_source=orphaned_by_source,
+                    )
+                else:
+                    report = self._build_legacy_skill_report(
+                        manager=manager,
+                        scopes=scopes,
+                        listing=active_listing,
+                        result=result,
+                        revision_before=revision_before,
+                        orphaned=legacy_orphaned,
+                        removed_by_source=removed_by_source,
+                    )
+            return _SkillRefreshOutcome(
+                registered=result.registered,
+                changed=changed,
+                notify=changed or forced,
+                covered=set(active_listing.sources),
+                report=report,
+            )
+        except Exception as e:
+            if not want_report:
+                # 内部轮次保持原样抛出：后台 loop 依此把失败 scope 并回 pending（Y9）。
+                raise
+            # #263：`exc_info=True` 的 traceback 无法脱敏 → 先脱敏（exception_text）再附净化后的
+            # traceback 文本。logger 自身不得再展开原始 traceback。
+            logger.error(
+                "MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s\n%s",
+                sanitize_refresh_message(exception_text(e)),
+                sanitize_text_for_diagnostics(
+                    redact_git_urls_in_text(
+                        "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                    )
+                ),
+            )
+            after = self._mcp_ref_snapshot(scopes)
+            # 部分注册/复活/变更用快照差分补（staging 中途异常时没有 StageMcpSkillsResult 可读）；
+            # 移除/孤儿只认本轮显式记账——并发生命周期回调的翻转不得归因给这次刷新。
+            registered, _removed_diff, _orphaned_diff, recovered = self._diff_mcp_snapshots(before, after)
+            removed = sorted(name for names in removed_by_source.values() for name in names)
+            orphaned = sorted(name for names in orphaned_by_source.values() for name in names)
+            # 孤儿→活跃恢复也是真实变更（技能重新可见），必须计入 changed 触发 update_skills。
+            changed = bool(registered or removed or orphaned or recovered)
+            if self.mcp_manager is not manager:
+                status = SkillRefreshStatus.SUPERSEDED
+            elif changed:
+                status = SkillRefreshStatus.PARTIAL_SUCCESS
+            else:
+                status = SkillRefreshStatus.ALL_SERVERS_FAILED
+            return _SkillRefreshOutcome(
+                registered=[],
+                changed=changed,
+                notify=changed,
+                covered=set(active_listing.sources) if active_listing is not None else set(),
+                report=SkillRefreshResult(
+                    scope=scope,
+                    bundle_id=scoped_bundle,
+                    status=status,
+                    skills_registered=tuple(sorted(set(registered) | set(recovered))),
+                    skills_removed=tuple(removed),
+                    skills_orphaned=tuple(orphaned),
+                    registry_changed=changed,
+                    error=sanitize_refresh_message(exception_text(e)),
+                ),
+            )
+
+    def _build_mcp_skill_report(
+        self,
+        *,
+        manager: object,
+        scopes: set[str] | None,
+        listing: SkillResourceEnumeration,
+        result: StageMcpSkillsResult,
+        revision_before: int,
+        superseded_bids: set[str],
+        removed_by_source: Mapping[str, list[str]],
+        orphaned_by_source: Mapping[str, list[str]],
+    ) -> SkillRefreshResult:
+        """详细 manager 的公共报告：per-source 结论 + 按 bid 归因的变更/失败明细。"""
+        scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
+        bundle_id = None if scopes is None else next(iter(scopes), None)
+        manager_swapped = self.mcp_manager is not manager
+        resources_by_bid = Counter(bid for bid, _resource in listing.pairs)
+        rows: dict[str, SkillServerRefresh] = {}
+        for bid, state in listing.sources.items():
+            outcome = server_outcome_from_enumeration(
+                state.status, resources=resources_by_bid.get(bid, 0), error=state.error
+            )
+            if bid in result.skipped_sources or bid in superseded_bids:
+                outcome = SkillServerOutcome(SkillServerOutcomeKind.SUPERSEDED)
+            rows[bid] = SkillServerRefresh(bundle_id=bid, outcome=outcome)
+
+        if scopes is None:
+            # 全量：registry 有 mcp refs 但已不活跃/未枚举的来源补 INACTIVE 明细（rust `known_sources`）。
+            known_sources = {
+                str(ref.get("source", "") or "")
+                for ref, _orphaned in self._skill_registry.all_refs()
+                if str(ref.get("source", "") or "").startswith("mcp:")
+            }
+            for source in known_sources:
+                bid = source[len("mcp:") :]
+                if bid in rows:
+                    continue
+                # 三态探针：只有**确认不可用**才补 INACTIVE；None（manager 不提供该面）不得当作不可用。
+                if self._manager_usable_client_state(manager, bid) is not False:
+                    continue
+                rows[bid] = SkillServerRefresh(
+                    bundle_id=bid,
+                    outcome=SkillServerOutcome(SkillServerOutcomeKind.INACTIVE),
+                )
+
+        failures_by_bid = self._materialization_failures_by_bid(result)
+
+        for bid, row in list(rows.items()):
+            outcome = row.outcome
+            if manager_swapped:
+                outcome = SkillServerOutcome(SkillServerOutcomeKind.SUPERSEDED)
+            rows[bid] = replace(
+                row,
+                outcome=outcome,
+                skills_registered=tuple(sorted(result.registered_by_source.get(bid, ()))),
+                skills_removed=tuple(sorted(removed_by_source.get(bid, ()))),
+                skills_orphaned=tuple(sorted(orphaned_by_source.get(bid, ()))),
+                materialization_failures=failures_by_bid.get(bid, ()),
+            )
+
+        report = build_report(
+            scope=scope,
+            bundle_id=bundle_id,
+            servers=list(rows.values()),
+            active_skill_count=self._active_mcp_skill_count(scopes),
+            registry_changed=self._skill_registry.revision != revision_before,
+        )
+        return replace(report, status=SkillRefreshStatus.SUPERSEDED) if manager_swapped else report
+
+    def _materialization_failures_by_bid(
+        self, result: StageMcpSkillsResult
+    ) -> dict[str, tuple[SkillMaterializationFailure, ...]]:
+        """按 bundle 归因的物化失败明细（URI 字符级净化、统一上限截断）。"""
+        out: dict[str, tuple[SkillMaterializationFailure, ...]] = {}
+        for bid, failures in result.failed_by_source.items():
+            out[bid] = tuple(
+                SkillMaterializationFailure(
+                    bundle_id=bid,
+                    # skill:// URI 是定位字段：只做字符级净化 + 截断；不跑 git URL 脱敏（会整段遮蔽）。
+                    uri=truncate_refresh_message(sanitize_text_for_diagnostics(uri)),
+                    # staging 已在记录点单次脱敏；此处只截断，避免二次脱敏吞标点。
+                    message=truncate_refresh_message(message),
+                )
+                for uri, message in failures
+            )
+        return out
+
+    def _build_legacy_skill_report(
+        self,
+        *,
+        manager: object,
+        scopes: set[str] | None,
+        listing: SkillResourceEnumeration,
+        result: StageMcpSkillsResult,
+        revision_before: int,
+        orphaned: Sequence[str],
+        removed_by_source: Mapping[str, list[str]],
+    ) -> SkillRefreshResult:
+        """旧式 duck-typed manager 的降级报告：无 per-source 枚举状态，但有 staging 失败明细。
+
+        用 ``registered_by_source`` + ``failed_by_source`` 合成 per-source 行：有注册 → SUCCESS（附
+        materialization_failures），failure-only → FAILED。全失败 → ``ALL_SERVERS_FAILED``，混合 →
+        ``PARTIAL_SUCCESS``，不冒充完整成功。``removed_by_source``（#323）含 fail-closed 丢弃的 name。
+        """
+        scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
+        bundle_id = None if scopes is None else next(iter(scopes), None)
+        changed = self._skill_registry.revision != revision_before
+        if self.mcp_manager is not manager:
+            return SkillRefreshResult(
+                scope=scope,
+                bundle_id=bundle_id,
+                status=SkillRefreshStatus.SUPERSEDED,
+                skills_registered=tuple(sorted(result.registered)),
+                registry_changed=changed,
+            )
+        resources_by_bid = Counter(bid for bid, _resource in listing.pairs)
+        failures_by_bid = self._materialization_failures_by_bid(result)
+        bids = sorted(set(result.registered_by_source) | set(failures_by_bid))
+        rows = []
+        for bid in bids:
+            registered = result.registered_by_source.get(bid, ())
+            # failure-only 的 bid 记为 FAILED：全失败 → ALL_SERVERS_FAILED，混合 → PARTIAL_SUCCESS。
+            # （枚举本身成功但全部技能物化失败，不应算 completed。）
+            kind = SkillServerOutcomeKind.SUCCESS if registered else SkillServerOutcomeKind.FAILED
+            rows.append(
+                SkillServerRefresh(
+                    bundle_id=bid,
+                    outcome=SkillServerOutcome(
+                        kind,
+                        resources=resources_by_bid.get(bid, 0) if registered else 0,
+                    ),
+                    skills_registered=tuple(sorted(registered)),
+                    skills_removed=tuple(sorted(removed_by_source.get(bid, ()))),
+                    materialization_failures=failures_by_bid.get(bid, ()),
+                )
+            )
+        removed = tuple(sorted(name for names in removed_by_source.values() for name in names))
+        if rows:
+            return build_report(
+                scope=scope,
+                bundle_id=bundle_id,
+                servers=rows,
+                active_skill_count=self._active_mcp_skill_count(scopes),
+                registry_changed=changed,
+                skills_removed=removed,
+                skills_orphaned=tuple(sorted(orphaned)),
+            )
+        return build_report(
+            scope=scope,
+            bundle_id=bundle_id,
+            servers=(),
+            active_skill_count=self._active_mcp_skill_count(scopes),
+            registry_changed=changed,
+            detailed=False,
+            skills_registered=tuple(sorted(result.registered)),
+            skills_removed=removed,
+            skills_orphaned=tuple(sorted(orphaned)),
+        )
+
+    def _orphan_mcp_source(self, bundle_id: str) -> list[str]:
+        """按**精确** source 把某 mcp 源的全部活跃 SKILL 标孤儿（不删条目）；返回翻转的 name 列表。"""
+        source = f"mcp:{bundle_id}"
+        flipped: list[str] = []
+        for name in self._skill_registry.active_names_for_source(lambda s: s == source):
+            if self._skill_registry.mark_orphan(name):
+                flipped.append(name)
+        return flipped
+
+    def _manager_has_usable_client(self, bundle_id: str) -> bool:
+        """生命周期回调用：是否有可用 client（探针异常/async 面 → 保守 True，跳过孤儿标记）。
+
+        无该面（旧式 fake）→ False，维持既有孤儿语义；明确 False → 确认不可用。
+        """
+        usable, probe_error = self._probe_usable_client(self.mcp_manager, bundle_id)
+        if probe_error:
+            return True
+        return usable is True
+
+    def _on_mcp_client_lifecycle(self, bundle_id: str, event: str) -> None:
+        """manager 生命周期回调（同步、无 await、无锁；异常不外溢，绝不打断状态机）。
+
+        - ``started``：标脏该来源并确保后台单飞任务（连接/start/restart 触发的核心入口）。
+        - ``stopped``/``unavailable``：若无并发替代的可用 client → 按 source 标孤儿 + 通知。
+        """
+        try:
+            if event == ClientLifecycleEvent.STARTED:
+                if self._skill_refresh_stopped:
+                    return  # 停机后只允许孤儿标记（下方 stopped/unavailable），不得复活调度
+                self._skill_refresh_failed_tokens.pop(bundle_id, None)
+                # eager 首装：成功枚举后 MUST 发 server:update_skills（即使集合未变）。
+                # 仅在存在 Socket.IO 客户端时登记：无客户端（纯本地 CLI）时 debouncer 的结算
+                # 也可能扰动交互式 prompt，且协议通知本就无人可收（后续 Agent 加入会主动拉取）。
+                if self.socketio_client is not None:
+                    self._skill_force_notify.add(bundle_id)
+                self._mark_skill_refresh_dirty(bundle_id)
+                self._ensure_skill_refresh_task()
+                return
+            if event not in (ClientLifecycleEvent.STOPPED, ClientLifecycleEvent.UNAVAILABLE):
+                return
+            if self._manager_has_usable_client(bundle_id):
+                # 已提交的新 client 仍健康（stop/restart 的交接窗口 / 被拒旧 client 的退役）→ 不误标。
+                return
+            orphaned = self._orphan_mcp_source(bundle_id)
+            self._skill_discovered_tokens.pop(bundle_id, None)
+            self._skill_refresh_failed_tokens.pop(bundle_id, None)
+            self._skill_force_notify.discard(bundle_id)
+            self._skill_notify_on_complete.discard(bundle_id)
+            if orphaned and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
+        except Exception:  # pragma: no cover — 外部回调防御
+            logger.warning(
+                "SKILL lifecycle handling failed for bundle_id=%r event=%r", bundle_id, event, exc_info=True
+            )
+
+    def _mark_skill_refresh_dirty(self, scopes: str | set[str] | None = None) -> None:
+        """标脏待刷新来源（``None``/全量吞并一切；集合合并）。停机后 no-op。"""
+        if self._skill_refresh_stopped:
+            return
+        if scopes is None or self._skill_refresh_pending is None:
+            self._skill_refresh_pending = None
+            return
+        if isinstance(scopes, str):
+            self._skill_refresh_pending.add(scopes)
+            return
+        self._skill_refresh_pending.update(scopes)
+
+    def _ensure_skill_refresh_task(self) -> None:
+        """确保后台单飞任务在跑（一次性 drain-to-idle；空闲即退出）。"""
+        if self._skill_refresh_stopped or self._skill_home is None or self.mcp_manager is None:
+            return
+        if self._skill_refresh_task is not None and not self._skill_refresh_task.done():
+            return
+        self._skill_refresh_task = asyncio.create_task(self._askill_refresh_loop())
+
+    def _settle_skill_refresh_notifications(self, outcome: "_SkillRefreshOutcome") -> None:
+        """结算一轮刷新的通知（后台 loop 与公共 API 共用，规则单一）。
+
+        ``changed`` / eager 成功强制通知 → ``mark_dirty``；lazy 超时补发（§4.4）只结算**本轮实际
+        覆盖**的超时来源（不误清无关轮次），结算后从 ``_skill_notify_on_complete`` 扣减。
+        """
+        timed_out = self._skill_notify_on_complete & outcome.covered
+        if (outcome.notify or timed_out) and not self._skill_refresh_stopped:
+            self._skill_debouncer.mark_dirty()
+        if timed_out:
+            self._skill_notify_on_complete -= timed_out
+
+    async def _askill_refresh_loop(self) -> None:
+        """消费 pending 的一次性刷新循环；失败轮按 Y9 语义并回 pending，无新事件则退出（不自旋）。"""
+        while not self._skill_refresh_stopped:
+            pending = self._skill_refresh_pending
+            if pending is None:
+                scopes: set[str] | None = None
+                self._skill_refresh_pending = set()
+            elif pending:
+                scopes = set(pending)
+                self._skill_refresh_pending = set()
+            else:
+                return
+            failed = False
+            outcome: _SkillRefreshOutcome | None = None
+            revision_before = self._skill_registry.revision
+            try:
+                outcome = await self._run_skill_refresh(scopes)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error("MCP 源 SKILL 刷新轮失败 / skill refresh round failed: %s", e, exc_info=True)
+                failed = True
+            if outcome is not None:
+                self._settle_skill_refresh_notifications(outcome)
+            elif self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:
+                # 🟡7：失败轮也可能已产生**部分** registry 变更（staging 中途异常）→ 补发通知。
+                self._skill_debouncer.mark_dirty()
+            new_pending = self._skill_refresh_pending
+            arrived = new_pending is None or bool(new_pending)
+            if failed:
+                if scopes is None:
+                    self._skill_refresh_pending = None
+                elif self._skill_refresh_pending is not None:
+                    self._skill_refresh_pending.update(scopes)
+            if not arrived:
+                return
+
+    async def aensure_skills_discovered(self, timeout: float | None = None) -> None:
+        """惰性发现（``client:get_skills`` 入口）：仅刷新未覆盖的可用 mcp 来源，有界等待、失败不硬。
+
+        已覆盖 → 零开销返回；在途轮次覆盖所需来源 → 直接等待该轮；无 manager/home/停机 → 立即返回。
+        超时/异常只记日志并返回当前 registry（wire 请求永不因此硬错）；``CancelledError`` 原样传播。
+        """
+        if self._skill_refresh_stopped or self.mcp_manager is None or self._skill_home is None:
+            return
+        manager = self.mcp_manager
+        tokens_fn = getattr(manager, "active_skill_source_tokens", None)
+        if not callable(tokens_fn):
+            return
+        try:
+            active: dict[str, tuple[object, int]] = tokens_fn()
+        except Exception:  # pragma: no cover — 防御性兜底
+            return
+        # 同一 client 已枚举失败（ENUMERATION_ERROR）且在冷却期内 → 不参与惰性重试，避免永久坏源让
+        # 每次 get_skills 都吃满超时；冷却到期后允许再试，lifecycle/通知触发的后台轮次不受此限。
+        now = asyncio.get_running_loop().time()
+
+        def _failed_recently(bid: str, token: tuple[object, int]) -> bool:
+            failed = self._skill_refresh_failed_tokens.get(bid)
+            if failed is None:
+                return False
+            failed_token, failed_at = failed
+            return failed_token == token and (now - failed_at) < _SKILL_FAILED_RETRY_COOLDOWN
+
+        needed = {
+            bid
+            for bid, token in active.items()
+            if self._skill_discovered_tokens.get(bid) != token and not _failed_recently(bid, token)
+        }
+        if not needed:
+            # 已覆盖（或已达失败退避）→ 零开销返回。
+            return
+        # 本次希望覆盖的来源集（后续超时补发按它与轮次 covered 的交集结算）。
+        needed_initial = set(needed)
+        bound = _GET_SKILLS_DISCOVERY_TIMEOUT if timeout is None else timeout
+        inflight = self._skill_refresh_inflight
+        external_covering = False
+        if inflight is None:
+            external_covering = True  # 外部全量轮覆盖一切
+            needed.clear()
+        elif inflight:
+            external_covering = bool(needed & inflight)
+            needed -= inflight
+        if needed:
+            self._mark_skill_refresh_dirty(needed)
+        task = self._skill_refresh_task
+        if task is None or task.done():
+            if not needed:
+                if external_covering:
+                    # 外部轮（如通知路径的 _restage_mcp_skills）不登记 task：等其释放单飞锁（有界）。
+                    await self._await_skill_refresh_lock(bound, needed_initial)
+                return
+            self._ensure_skill_refresh_task()
+            task = self._skill_refresh_task
+            if task is None:
+                return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=bound)
+        except TimeoutError:
+            # lazy 超时：返回当前活跃集合（不清空既有 refs），**被超时轮次覆盖到这些来源时** MUST
+            # 补发 server:update_skills（§4.4：无论集合是否变化）。
+            self._skill_notify_on_complete.update(needed_initial)
+            logger.warning(
+                "client:get_skills 惰性发现超时（%ss），返回当前 registry / lazy discovery timed out", bound
+            )
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            # shield 的共享轮次被第三方（shutdown）取消：本请求未被取消 → 返回当前 registry，不硬错。
+            logger.warning("client:get_skills 共享刷新轮次被取消，返回当前 registry / shared refresh cancelled")
+        except Exception as e:
+            logger.error("client:get_skills 惰性发现失败 / lazy discovery failed: %s", e, exc_info=True)
+
+    async def _await_skill_refresh_lock(self, timeout: float, needed: set[str]) -> None:
+        """有界等待单飞锁释放（外部在途轮次完成）；超时把 ``needed`` 登记为待补发来源。
+
+        #323：成功获锁**不清** ``_skill_notify_on_complete``——外部轮由
+        :meth:`_settle_skill_refresh_notifications` 按「**实际覆盖**的超时来源」结算；此处盲清会把
+        未被该轮覆盖的来源一并丢弃（§4.4 的 MUST 补发将永久丢失）。标记只由覆盖轮结算。
+        时序依据：结算发生在 ``_run_skill_refresh`` 释放锁**之后、同一事件循环步内**（调用方
+        :meth:`_restage_mcp_skills` 在两者之间无 await），因此本方法获锁成功时覆盖轮必已结算完毕；
+        该「无 await」不变量由 `_restage_mcp_skills` 的注释显式守护。
+        """
+        acquired = False
+        try:
+            await asyncio.wait_for(self._skill_refresh_lock.acquire(), timeout=timeout)
+            acquired = True
+        except TimeoutError:
+            self._skill_notify_on_complete.update(needed)
+            logger.warning(
+                "client:get_skills 等待外部 SKILL 刷新轮次超时（%ss），返回当前 registry", timeout
+            )
+        finally:
+            if acquired:
+                # 仅释放锁；待补发标记由外部轮的 _settle_skill_refresh_notifications 结算（覆盖才清）。
+                self._skill_refresh_lock.release()
+
+    # ── #317 B：公共结构化 MCP SKILL 刷新 API ─────────────────────────────────
+    async def arefresh_mcp_skills(self) -> SkillRefreshResult:
+        """刷新**全部**已连接 mcp 源的 SKILL，等待完成并返回结构化结果 / Refresh all MCP sources.
+
+        只作用于 ``mcp:`` 源；user / marketplace 不动。与后台生命周期刷新共用单飞锁（串行），
+        返回本轮真实结果。集合实际变化时经既有 debouncer 发 ``server:update_skills``（协议 MUST）。
+
+        状态见 :class:`SkillRefreshStatus`：成功空集 / 完整成功 / 部分失败（按 bundle 定位）/
+        整体失败 / UNAVAILABLE / SUPERSEDED。取消：``CancelledError`` 原样传播，锁释放，已提交的
+        部分结果保留，下一次刷新按成功全量列表收敛。宿主可自行 ``asyncio.wait_for`` 加预算（本 API
+        不加隐藏超时；单 source 枚举/单子资源读取已分别有 30s 上界）。
+
+        说明 / Note: 本方法按 :meth:`_settle_skill_refresh_notifications` 结算本轮的 wire 通知——
+        registry 真实变化 / eager force / lazy 超时补发（本轮覆盖的超时来源；§4.4）；调用前已置脏的
+        lifecycle 后台 pending **不被吞并**——公共轮之后可能再枚举一次（单飞保证不并发，通知经去抖
+        合并，无重复 wire）。
+        """
+        return await self._askill_refresh_report(None)
+
+    async def arefresh_mcp_skills_for(self, bundle_id: str) -> SkillRefreshResult:
+        """刷新**单个** mcp 源的 SKILL 并返回结构化结果 / Refresh one MCP source by bundle_id.
+
+        bundle 未激活/已停止（含语法合法但未配置的 id）→ 不枚举，既有技能按精确 source 标孤儿
+        （文件保留），返回 ``servers=[INACTIVE]`` + ``SUCCESS_EMPTY``（对齐 rust-sdk #311 的 scoped
+        分支；宿主应以 inventory 校验 id，勿把未知 id 的 ``SUCCESS_EMPTY`` 展示成"刷新成功"）。
+        **语法非法**的 id 不抛异常，返回 ``UNAVAILABLE`` 并附脱敏错误。
+        """
+        if not is_valid_bundle_id(bundle_id):
+            return unavailable_result(
+                SkillRefreshScope.BUNDLE,
+                bundle_id=bundle_id,
+                error=f"invalid bundle_id: {bundle_id!r}",
+            )
+        return await self._askill_refresh_report({bundle_id})
+
+    async def _askill_refresh_report(self, scopes: set[str] | None) -> SkillRefreshResult:
+        """公共刷新入口：门闸 → 单飞轮（want_report）→ 通知/惰性补发结算 → 报告。"""
+        scope = SkillRefreshScope.ALL if scopes is None else SkillRefreshScope.BUNDLE
+        bundle_id = None if scopes is None else next(iter(scopes), None)
+        if self._skill_refresh_stopped:
+            return unavailable_result(scope, bundle_id=bundle_id, error="computer is stopped")
+        if self.mcp_manager is None or self._skill_home is None:
+            return unavailable_result(
+                scope,
+                bundle_id=bundle_id,
+                error="MCP manager or SKILL home is not ready",
+            )
+        revision_before = self._skill_registry.revision
+        try:
+            outcome = await self._run_skill_refresh(scopes, want_report=True)
+        except asyncio.CancelledError:
+            # 取消：已提交的部分变更仍需通知；随后原样传播（锁由 _run_skill_refresh 的上下文释放）。
+            if self._skill_registry.revision != revision_before and not self._skill_refresh_stopped:
+                self._skill_debouncer.mark_dirty()
+            raise
+        if outcome.report is None:  # pragma: no cover — want_report 恒返回报告；防御性兜底
+            return unavailable_result(scope, bundle_id=bundle_id, error="refresh produced no report")
+        # 公共轮次也可能是 lazy 超时的完成轮：与后台 loop 共用同一结算规则（§4.4）。
+        self._settle_skill_refresh_notifications(outcome)
+        return outcome.report
+
+    def attach_mcp_manager(self, manager: MCPServerManager) -> None:
+        """装入外部构造的 manager 并安装生命周期回调（集成夹具/宿主注入用）。
+
+        说明 / Note: 多 Computer 共享同一个 manager 不支持（回调 last-wins）；每个 Computer 应持有
+        独立 manager（staging 磁盘隔离另见文档）。本方法重置技能刷新状态（与 boot_up 对称），
+        使 shutdown 后再注入新 manager 的宿主路径也能重新触发发现。
+        **旧 manager 的关闭归属宿主**：attach 只解绑其 lifecycle callback，不 close；若旧 manager 仍在
+        运行，宿主负责其生命周期。SKILL Home 未解析时在此解析（供未走 boot 的宿主路径使用）。
+        """
+        previous = self.mcp_manager
+        if previous is not None and previous is not manager:
+            try:
+                previous.set_client_lifecycle_callback(None)
+            except Exception:  # pragma: no cover — 旧 manager 防御
+                logger.warning("failed to unbind lifecycle callback from previous MCP manager", exc_info=True)
+        if self._skill_refresh_task is not None and not self._skill_refresh_task.done():
+            self._skill_refresh_task.cancel()
+        self._skill_refresh_task = None
+        self._skill_refresh_stopped = False
+        self._skill_refresh_pending = set()
+        self._skill_refresh_inflight = set()
+        self._skill_discovered_tokens.clear()
+        self._skill_refresh_failed_tokens.clear()
+        self._skill_force_notify.clear()
+        self._skill_notify_on_complete.clear()
+        if self._skill_home is None:
+            try:
+                self._skill_home = self._resolve_skill_home()
+            except Exception as e:  # pragma: no cover — 防御性兜底
+                logger.error(f"attach_mcp_manager: SKILL Home 解析失败: {e}", exc_info=True)
+        self.mcp_manager = manager
+        manager.set_client_lifecycle_callback(self._on_mcp_client_lifecycle)
+
+    def _reconcile_orphans(
+        self, present_names: set[str], source_pred: Callable[[str], bool]
+    ) -> list[str]:
+        """
+        **旧式 duck-typed manager 回退 / user 源**的孤儿对账（按源谓词限定）/ Orphan reconciliation for
+        the legacy manager fallback and the user source.
 
         当前活跃、``source_pred(source)`` 命中、但本轮 ``present_names`` 未出现的 SKILL →
         :meth:`SkillRegistry.mark_orphan`（消失即从 ``get_skills`` 排除；恢复由 staging 的 ``register_or_update``
-        命中孤儿条目自动完成）。``source_pred`` 把对账**限定在单一源**——mcp（``startswith("mcp:")``）/ user
-        （``== SOURCE_USER``）/ 后续 marketplace（#61）各自传入谓词，互不误标。
+        命中孤儿条目自动完成）。``source_pred`` 把对账**限定在单一源**——user（``== SOURCE_USER``）/
+        后续 marketplace（#61）各自传入谓词，互不误标。**detailed mcp manager 不走本方法**：其成功全量
+        列表缺席由 :meth:`_arefresh_mcp_skills_locked` 做 **unregister（移除）**（skill.md §5）。
         ``source_pred`` confines reconciliation to a single source so the others are never mis-orphaned.
         """
+        flipped: list[str] = []
         for ref in self._skill_registry.active_refs():
             source = ref.get("source", "") or ""
             name = ref.get("name", "") or ""
             if name and name not in present_names and source_pred(source):
-                self._skill_registry.mark_orphan(name)
+                if self._skill_registry.mark_orphan(name):
+                    flipped.append(name)
+        return flipped
 
     # ── v0.2.1 事件触发链：去抖结算 + user 源 watcher（S14，#67）────────────────
     async def _emit_update_skills_now(self) -> None:
@@ -2015,6 +2941,9 @@ class Computer(BaseComputer[PromptSession]):
         ``asyncio.timeout`` 因协程「正常返回」而不抛 ``TimeoutError``，嵌入宿主拿不到超时信号。装饰器在
         收尾处按**计数快照**还原本次调用期间被吞的取消。详见 :mod:`a2c_smcp.utils.cancellation`。
         """
+        # #317：先闸断技能刷新——停机窗口内到达的 lifecycle 回调只标孤儿、不再调度新轮/emit。
+        self._skill_refresh_stopped = True
+        # 0.4.2 hotfix（#227）回补：先关闭资源刷新任务，再走统一的 manager 拆除路径。
         await self._close_resource_refresh()
         if self._skill_watcher is not None:
             self._skill_watcher.stop()
@@ -2028,11 +2957,12 @@ class Computer(BaseComputer[PromptSession]):
         self.mcp_manager = None
         inflight = [
             task
-            for task in (self._tool_refresh_task, self._resource_refresh_task)
+            for task in (self._tool_refresh_task, self._resource_refresh_task, self._skill_refresh_task)
             if task is not None and not task.done()
         ]
         self._tool_refresh_task = None
         self._resource_refresh_task = None
+        self._skill_refresh_task = None
         for task in inflight:
             task.cancel()
         for task in inflight:
@@ -2861,6 +3791,7 @@ class Computer(BaseComputer[PromptSession]):
             oauth_credential_store=self._oauth_credential_store,
             materializer=self._materialize_for_start,
             mcp_start_concurrency=self._mcp_start_concurrency,
+            client_lifecycle_callback=self._on_mcp_client_lifecycle,
         )
 
     async def oauth_status(self, bundle_id: str) -> OAuthStatus:

@@ -31,13 +31,13 @@ from typing import Any
 from rich.markup import escape
 
 from a2c_smcp.computer.cli.commands import (
+    emit_settings_errors,
     flag_value,
-    format_settings_errors,
     print_unknown_subcommand,
     resolved_settings_with_errors,
     settings_axes_of,
 )
-from a2c_smcp.computer.cli.utils import console, console_err
+from a2c_smcp.computer.cli.utils import console, console_err, display_repr
 from a2c_smcp.computer.settings.raw import (
     SettingsFileCorruptError,
     read_raw_object,
@@ -58,6 +58,7 @@ from a2c_smcp.computer.settings.scope import (
     workdir_project_settings_path,
 )
 from a2c_smcp.computer.settings.store import atomic_write_json, file_lock
+from a2c_smcp.utils.diagnostics import exception_text
 
 EXIT_OK = 0
 EXIT_USER_ERROR = 1
@@ -146,13 +147,11 @@ def _read_scope_with_errors(
 def _emit_errors(errors: list[SettingsValidationError]) -> None:
     """把 settings 校验错误打 **stderr**（#157）——stdout 恒为机读 JSON，``settings show | jq`` 须仍可用。
 
-    整行经 :func:`rich.markup.escape`（#295）：``field`` 含原始 JSON 键，手编 ``evil[/]a[/]b`` 会让 rich 抛
-    ``MarkupError`` 并让 ``settings show`` / ``settings get`` 直接 traceback；未转义时 ``settings.json[user]``
-    的 scope 文本也会被当样式标签吞掉。脱敏在 :func:`format_settings_errors` 层做（本函数只负责安全呈现）。
-    Diagnostics on stderr; each line escaped so untrusted keys cannot break the markdown/markup parser.
+    #310 起呈现本身统一走 :func:`emit_settings_errors`（与启动期审批门**同一出口**）：脱敏在
+    :func:`format_settings_errors`，转义在 printer。本函数只剩「选哪个 stream」这一件事。
+    Diagnostics on stderr via the shared, escape-safe printer.
     """
-    for line in format_settings_errors(errors):
-        console_err.print(f"[yellow]{escape(line)}[/yellow]")
+    emit_settings_errors(errors, stream=console_err)
 
 
 # ── handlers ──────────────────────────────────────────────────────────────────
@@ -230,13 +229,17 @@ def _warn_inert_fields(doc: Mapping[str, Any], enum: SettingsScope) -> None:
         return
     parts: list[str] = []
     if project_only:
+        # 键名来自手编 settings.json、`repr` **不防 markup**（#310）——逐段在此转义，下方只做拼接。
         parts.append(
-            f"{', '.join(map(repr, project_only))} (personal/trusted decision in git-tracked project settings; "
+            f"{escape(', '.join(map(repr, project_only)))} (personal/trusted decision in git-tracked project settings; "
             "move it to settings.local.json or the user scope)"
         )
     if policy_only:
-        parts.append(f"{', '.join(map(repr, policy_only))} (policy-only; settable only from the managed policy source)")
+        parts.append(
+            f"{escape(', '.join(map(repr, policy_only)))} (policy-only; settable only from the managed policy source)"
+        )
     console_err.print(
+        # markup-safe: 各段构造处已 escape；`; ` 分隔符与 `enum.value`（SettingsScope）为固定字面量
         f"[yellow]! present in the {enum.value} settings but will NOT take effect: {'; '.join(parts)}[/yellow]"
     )
 
@@ -282,7 +285,10 @@ def settings_set(
             "readRoots does not take effect in the project scope (personal/trusted decision; project "
             "settings.json is git-tracked) — set it in settings.local.json or the user scope"
         )
-        console_err.print(f"[yellow]! {key!r} was NOT written to the project settings: {reason}[/yellow]")
+        # `key` 是 CLI 原样输入，`!r` 不防 markup（#310）；`reason` 是本函数内的固定字面量。
+        console_err.print(
+            f"[yellow]! {display_repr(key)} was NOT written to the project settings: {reason}[/yellow]"  # markup-safe: reason 固定字面量
+        )
         if json_output:
             console.print_json(data={"scope": scope, "key": key, "ignored": True, "reason": reason})
             return EXIT_OK
@@ -346,7 +352,8 @@ def settings_edit(
     try:
         subprocess.run([*edit_cmd.split(), str(path)], check=True, env=sub_env)  # noqa: S603 — $EDITOR 子进程（CLI 运行时，非沙箱）
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        return _err(f"editor failed: {e}", json_output=json_output), None
+        # `_err` 内部统一 `escape`，此处只做**脱敏**——传已经转义过的文本会双重转义（`[` → `\[`）。
+        return _err(f"editor failed: {exception_text(e)}", json_output=json_output), None
 
     console.print(f"[green]✓ edited {escape(scope)} settings ({escape(str(path))})[/green]")
     return EXIT_OK, reconcile_cb

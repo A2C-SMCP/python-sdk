@@ -45,6 +45,17 @@ class AgentAuthProvider(ABC):
         获取连接认证信息，用于Socket.IO连接时的auth参数
         Get connection authentication info, used for Socket.IO connection auth parameter
 
+        **#316 契约**：SDK 以 bound method 把它交给 python-socketio，在**每次成功建立 Engine.IO 连接**
+        （namespace CONNECT 之前）时求值——必须返回**当前可用**凭据（token 过期后能拿到新值），并在自动重连
+        循环里被反复调用（自带缓存 / 超时，勿无界阻塞）。**异常不经过 SDK**：该 callable 在上游 Engine.IO
+        建链处理器内求值。**当前依赖下限**（engineio>=4.14 / python-socketio>=5.17，v0.5.2 起）把上游
+        处理器异常包装重抛为 ``ConnectionError('Connect handler failed: ...')``（仍属 socketio
+        ``ConnectionError``）；更旧的上游（engineio 4.12.x）会吞掉异常、表现为约 1 秒后的通用
+        ``ConnectionError``。两种形态都只废掉当次尝试，下一次重试重新求值。消息中不得内嵌 token / secret。
+        调用线程：sync 首连在宿主线程、自动重连在 socketio 重连后台线程；async 恒在事件循环内。
+        Called on every established Engine.IO connection (and repeatedly during auto-reconnect); must return
+        fresh credentials, be thread-safe and never embed secrets in raised errors.
+
         Returns:
             dict[str, Any] | None: 认证信息字典 / Authentication info dictionary
         """
@@ -55,6 +66,17 @@ class AgentAuthProvider(ABC):
         """
         获取连接请求头，用于Socket.IO连接时的headers参数
         Get connection headers, used for Socket.IO connection headers parameter
+
+        **#316 契约**：每次 ``connect()`` 调用（含自动重连的每次尝试）起点求值；#112 起 headers **不承载**
+        连接面鉴权（凭据走 ``get_connection_auth``），这里只放路由类 header。**异常语义**：首连原样冒出；
+        自动重连循环内 SDK 仅把传输族异常（``ConnectionError`` / ``TimeoutError`` + httpx/httpcore/requests/
+        urllib3/aiohttp 模块内异常）规整为 socketio ``ConnectionError`` 以继续重试（次数受
+        ``reconnection_attempts`` 控制）；裸 ``OSError`` 的其它子类（``FileNotFoundError`` / ``ssl.SSLError`` /
+        ``socket.gaierror`` 等本地 / DNS / TLS 错误）与编程错误原样逃出（例外：``RuntimeError`` 属既有握手
+        异常族，循环内按 Y10 规整；``ValueError`` 由上游吞掉后重试）。
+        消息不得内嵌 secret。线程/循环语境同 :meth:`get_connection_auth`。
+        Evaluated at the start of every ``connect()`` call (including reconnect attempts); routing-only since
+        #112 (credentials go in ``get_connection_auth``).
 
         Returns:
             dict[str, str]: 请求头字典 / Headers dictionary

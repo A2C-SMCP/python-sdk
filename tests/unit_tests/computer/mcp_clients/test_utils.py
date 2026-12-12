@@ -65,6 +65,17 @@ def test_client_factory_type(config_factory, expected_type):
     assert isinstance(client, expected_type)
 
 
+@pytest.mark.parametrize(
+    "config_factory",
+    [StdioServerConfigFactory, SseServerConfigFactory, StreamableHttpServerConfigFactory],
+)
+def test_client_factory_forwards_state_change_callback(config_factory):
+    """#317：state_change_callback 必须透传到四种 client（manager 据此把 error 转成 orphan）。"""
+    cb = lambda source, dest: None  # noqa: E731
+    client = client_factory(config_factory.build(), state_change_callback=cb)
+    assert client._state_change_callback is cb
+
+
 def test_client_factory_handshake_timeout_policy():
     """#247：deadline 按传输类型配置（stdio 冷启动 120s；非 OAuth 30s；交互式 OAuth 无上界）。"""
     stdio_client = client_factory(StdioServerConfigFactory.build())

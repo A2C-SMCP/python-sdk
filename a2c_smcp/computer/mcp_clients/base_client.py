@@ -224,6 +224,10 @@ class BaseMCPClient(ABC, Generic[ParamsT]):
         # 死亡」——只有后者才允许 done-callback 收敛为 ``error``（否则会把连接中的 client 提交成坏状态）。
         # Whether MCP initialize() completed; only post-connect transport deaths converge to error.
         self._session_ready: bool = False
+        # #317：传输层 read stream 已结束/关闭（stdio 子进程退出、EOF）。由 stdio 的 read-stream tap
+        # 在 receive 层置位；``is_session_usable`` 据此在状态机收敛前就判死（manager 不再复用它）。
+        # Transport read stream ended (stdio child exit/EOF); marks the client dead before state convergence.
+        self._transport_eof: bool = False
         # #247：意外终止收敛任务（强引用防 GC；测试据此确定性等待）。
         # Task converging an unexpectedly-dead keep-alive task to `error`; held to prevent GC.
         self._converge_task: asyncio.Task | None = None
@@ -310,10 +314,29 @@ class BaseMCPClient(ABC, Generic[ParamsT]):
         task = self._session_keep_alive_task
         return (
             self.state == STATES.connected
+            and not self._transport_eof
             and self._async_session is not None
             and task is not None
             and not task.done()
         )
+
+    def _on_transport_eof(self) -> None:
+        """传输层 read stream 已结束/关闭 → 标记不可用并驱动到 ``error``（#317）。
+
+        由 :class:`~a2c_smcp.computer.mcp_clients.stdio_client._EOFWatchReceiveStream` 在 receive 层
+        同步调用（事件循环线程）。mcp 的 stdio ``stdout_reader`` 在子进程 EOF 时**正常返回**、不会取消
+        host task，故 keep-alive 不会自行收敛；此处补上该信号。幂等；状态机迁移经既有
+        :meth:`_spawn_convergence`（等待在途 transition、TOCTOU 复核）。
+        """
+        if self._transport_eof:
+            return
+        self._transport_eof = True
+        task = self._session_keep_alive_task
+        if task is None or task.done():
+            return
+        if self.state != STATES.connected or self._close_event.is_set():
+            return
+        self._spawn_convergence(task)
 
     @property
     def initialize_result(self) -> InitializeResult | None:
@@ -819,6 +842,8 @@ class BaseMCPClient(ABC, Generic[ParamsT]):
         self._async_session_closed_event.clear()
         # #247：换代后在新会话 initialize() 完成前不得把任务死亡当作「连接后失败」。
         self._session_ready = False
+        # #317：新会话代际重置传输 EOF 标记。
+        self._transport_eof = False
         self._create_session_error = None
         await self._close_task()
 

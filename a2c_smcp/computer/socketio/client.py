@@ -129,10 +129,11 @@ injected via ``SMCPComputerClient.connect(url, auth_provider=...)``.
     native path (async is recommended).
 
 Provider 契约（务必遵守）/ Provider contract (must follow):
-  - 异常**不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游限制，跟踪 #201）/
-    exceptions MUST NOT embed secrets (engineio logs their traceback; upstream limitation #201);
-  - 无超时保障：provider 永不返回会无限挂起握手（上游缺陷，跟踪 #201）/
-    no timeout guarantee: a never-returning provider hangs the handshake (upstream defect #201);
+  - 异常**不得内嵌 secret**——engineio 会对 provider 异常打印 traceback（上游设计立场；#201 已 CLOSED，
+    v0.5.2 起异常可见为 `Connect handler failed: ...`）/
+    exceptions MUST NOT embed secrets (engineio logs their traceback; upstream stance, #201 closed);
+  - 无超时保障：provider 永不返回会无限挂起握手（上游永久立场 socketio#1594；#201 已 CLOSED）/
+    no timeout guarantee: a never-returning provider hangs the handshake (upstream stance; #201 closed);
   - SDK 不持久化、不打印 auth payload / the SDK never persists or logs the auth payload.
 """
 
@@ -1456,6 +1457,12 @@ class SMCPComputerClient(AsyncClient):
         # Server 通过 session 保证请求来自同一 office；computer 标识仍需匹配（隔离不变量显式 raise）
         if self.computer.name != data["computer"]:
             raise SMCPNamespaceError("计算机标识不匹配")
+        # #317：首装触发之一「首次 client:get_skills」——对尚未覆盖的可用 mcp 源做**有界**惰性发现。
+        # 先校验 computer 再触发（畸形请求不得占用全量 RPC）；方法自身吞超时/异常，wire 不因此硬错。
+        try:
+            await self.computer.aensure_skills_discovered()
+        except Exception as e:  # pragma: no cover — 防御性兜底（方法内部已各自降级）
+            logger.error("client:get_skills 惰性发现失败（返回当前 registry）: %s", e, exc_info=True)
         return GetSkillsRet(skills=self.computer.get_skills(), req_id=data["req_id"])
 
     async def on_get_skill(self, data: GetSkillReq) -> GetSkillRet | ErrorPayload:

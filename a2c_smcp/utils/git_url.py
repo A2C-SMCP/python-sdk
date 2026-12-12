@@ -35,13 +35,16 @@ git URL 展示脱敏单一权威（python-sdk#261）/ Git URL display redaction,
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 # 无法安全呈现时的统一占位符（与 rust 逐字节一致）/ Placeholder literal shared with rust.
 REDACTED_GIT_SOURCE = "<redacted-git-source>"
+# 路径轴**段级**掩码占位（保留路径结构）；整值 fail-closed 用 ``REDACTED_GIT_SOURCE``（#329）。
+REDACTED_SOURCE_SEGMENT = "<redacted-source>"
 
 # 允许展示的 scheme（与 rust ``git_url_for_display`` 白名单一致）/ Supported schemes.
 _SUPPORTED_SCHEMES = frozenset({"ssh", "git", "http", "https", "file"})
@@ -134,6 +137,98 @@ def credential_like_text(text: str) -> bool:
             break
         probe = decoded
     return "@" in probe or ":" in probe
+
+
+# ── 解码链凭据形态判据（#313 单一源：settings 名字 / 散文 token / reason / redact_ledger_key 共用）──
+# 与 :func:`credential_like_text` 的分工：后者是「URL 语境」的宽判据（任意 `@`/`:`/残留 `%` 即真），
+# 用于 :func:`diagnostic_url_for_display` 的 fail-closed 展示；本组判据回答更窄的问题——
+# 「能否排除 userinfo / 是否呈 scp-like」，供逐 token / 单个不可信名字使用（负对照不被误遮）。
+_WINDOWS_DEVICE_PREFIX_RE = re.compile(r"^\\\\[?.]\\")
+# 盘符**不要求后跟斜杠**：`C:repos\x`（drive-relative）与 `C:\repos\x` 都必须剥。
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+# scp-like 探测：`user@host:`，path 不参与判定（可空、可继续含分隔符）。
+_SCP_LIKE_DETECT_RE = re.compile(r"^[^\s/@\\:]+@[^\s/@\\:]+:")
+
+
+def decode_chain(text: str) -> list[str]:
+    """
+    原文 + 逐轮 ``percent-decode → NFKC`` 的中间形态（#293；与 #282 同一解码链口径）/
+    Raw text plus each percent-decode/NFKC iteration.
+
+    顺序是 **percent-decode → NFKC**（先解码再归一，全角 ``％３A`` 解码后才是 ``：``）。
+    轮数上界 :data:`_MAX_CREDENTIAL_DECODE_ROUNDS`（只保证终止）。
+    """
+    forms = [text]
+    current = text
+    for _ in range(_MAX_CREDENTIAL_DECODE_ROUNDS):
+        decoded = unicodedata.normalize("NFKC", unquote(current))
+        if decoded == current:  # 不动点：再迭代也不变
+            break
+        forms.append(decoded)
+        current = decoded
+    return forms
+
+
+def decode_chain_any(text: str, predicate: Callable[[str], bool]) -> bool:
+    """
+    原文与每个 ``percent-decode → NFKC`` 形态是否有一项满足 ``predicate``（#313）/
+    Whether any decode-chain form satisfies ``predicate``.
+
+    展示面判据不得可抛（意外 → fail-closed）。**轮数耗尽仍有残留 ``%``** → 无法排除更深层编码，
+    同样 fail-closed（覆盖 >10 层编码；``100%25done`` 这类不动点在 2 轮内停住，不受影响）。
+    """
+    try:
+        forms = decode_chain(text)
+        if any(predicate(form) for form in forms):
+            return True
+        return len(forms) > _MAX_CREDENTIAL_DECODE_ROUNDS and "%" in forms[-1]
+    except Exception:  # noqa: BLE001 - 展示面判据不得可抛，意外即 fail-closed
+        return True  # pragma: no cover - 防御性兜底（unquote/normalize 对非法输入不抛）
+
+
+def has_userinfo_shape(text: str, *, strip_windows_prefixes: bool = True) -> bool:
+    """
+    文本是否**无法排除** ``user:secret@host``（#293 的 fail-closed 判据）/ Cannot rule out userinfo.
+
+    判据：剥掉 Windows 盘符前缀后，**最后一个** ``@`` 出现在**第一个** ``:`` 之后。
+
+    - 用 ``rfind("@")`` 而非 ``find``：``alice@corp:pw@example.com`` 的首个 ``@`` 在 ``:`` 之前，
+      只看首个会漏（复审 2🔴）。
+    - 用**整条文本**而非逐段：凭据里的字面 ``\\`` / ``/``（``alice:pw/x@example.com``）会把一个 userinfo
+      拆成两段，逐段判定同样会漏（复审 3🟡）。
+    - 剥盘符 / 设备前缀（``strip_windows_prefixes=True``，**路径轴专用**）：``C:\\repos\\alice@corp\\x``、
+      ``C:repos\\alice@corp\\x``（drive-relative）、``\\\\?\\C:\\repos\\...`` / ``\\\\.\\C:\\repos\\...``
+      里的 ``:`` 是盘符，不是 userinfo 分隔符；不剥会误遮 Windows 路径（架构师点名的负对照）。
+
+    #313：名字 / 散文 token 不是文件系统路径，须传 ``strip_windows_prefixes=False``——否则
+    ``x:pw@host`` 的**单字母用户名**会被当成盘符剥掉（``x:`` → ``pw@host`` 无 ``:``）而漏判。
+    """
+    if strip_windows_prefixes:
+        text = _WINDOWS_DRIVE_PREFIX_RE.sub("", _WINDOWS_DEVICE_PREFIX_RE.sub("", text))
+    colon = text.find(":")
+    return text.rfind("@") > colon >= 0
+
+
+def has_scp_like_source(text: str) -> bool:
+    """
+    文本的**任一路径段**是否呈 scp-like 源（``user@host:``，含 user 位 PAT）/ scp-like segment.
+
+    path 不参与判定（可空、可继续含分隔符），故 ``user@host:`` 与 ``user@host:/abs/path`` 都能命中；
+    段切保持线性（大 token 不 O(n²)）。ADS 形态 ``...\\alice@corp\\out.txt:stream`` 因 host 后是分隔符
+    而非 ``:`` 不命中；**同一段内**的 ``alice@corp:stream`` 与 scp-like 结构不可区分，fail-closed。
+    """
+    return any(_SCP_LIKE_DETECT_RE.match(segment) for segment in re.split(r"[/\\]", text))
+
+
+def has_credential_shape(text: str) -> bool:
+    """
+    文本是否呈凭据形态：userinfo（``user:secret@host``）**或** scp-like（``user@host:path``）（#313）/
+    Credential-shaped text: userinfo or scp-like.
+
+    名字 / 散文 token / ``redact_ledger_key`` 的单一判据入口；解码链由调用方
+    :func:`decode_chain_any` 提供（逐形态判 + 轮数耗尽 fail-closed）。
+    """
+    return has_userinfo_shape(text, strip_windows_prefixes=False) or has_scp_like_source(text)
 
 
 def diagnostic_url_for_display(raw: object) -> str:
@@ -331,13 +426,86 @@ def redact_git_urls_in_text(text: str) -> str:
 # （OSC 52 改写剪贴板）与日志行伪造的根源；Cf（方向覆盖等）与 rust 口径一致不处理。
 _UNSAFE_CHAR_CATEGORIES = frozenset({"Cc", "Cs"})
 
-# userinfo 形态片段：`user:secret@`（要求 `@` 前存在 `:`，避免误伤 `alice@corp` 这类合法路径名）。
-# #263 复审：PAT / username-only 的 `TOKEN@host` 也是凭据——**但只在 URL 语境下**（路径里出现 scheme 残形
-# `:/` 或 `://`）才遮蔽，否则 `alice@corp` 这类合法文件名会被误伤。percent-encoded 冒号（`alice%3Apw@`）
-# 先 decode 再判定。
-_USERINFO_SEGMENT_RE = re.compile(r"[^\s/\\:@]+:[^\s/\\@]+@")
 # scheme 段尾（`x=https:` / `ssh:`）：要求 scheme 名 ≥2 字符，避免把 Windows 盘符 `C:` 当 scheme。
 _SCHEME_TAIL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:$")
+# URL 形态**必须锚定开头**：`plugins/alice.../x=https://...` 里的 `://` 不是 scheme，前缀凭据仍要判。
+_URL_FORM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _has_segment_credential_shape(form: str) -> bool:
+    """
+    单个路径段 / URL authority（某一解码形态）是否呈凭据（#329）/ Credential shape in segment or authority.
+
+    **不剥盘符**：段/authority 里的 ``x:`` 是单字母用户名（``x:pw@host``），不是 drive 前缀；
+    盘符剥离只发生在 :func:`_strip_path_drive` 判定的可信路径整值上。
+    """
+    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)
+
+
+def _strip_path_drive(text: str) -> str:
+    """
+    可信盘符剥离（#329）/ Strip a trusted drive prefix from a path value.
+
+    仅当形态是 device 前缀、drive-absolute（``C:\\`` / ``C:/``，URL rest 允许前导 ``/``），或
+    drive-relative 且首个 ``@`` 前已有分隔符（``C:repos/alice@corp/x``）时才剥；``x:pw@host`` /
+    ``C:pw@host`` 这类单字母用户名 / 无分隔符形态**不剥**（否则 userinfo 判据被绕过）。
+    """
+    body = text[1:] if text.startswith("/") else text
+    device = _WINDOWS_DEVICE_PREFIX_RE.match(body)
+    if device:
+        body = body[device.end():]
+    absolute = re.match(r"^[A-Za-z]:[\\/]", body)
+    if absolute:
+        return body[absolute.end():]
+    drive = re.match(r"^[A-Za-z]:", body)
+    if drive:
+        at = body.find("@")
+        head = body if at < 0 else body[:at]
+        if any(sep in head for sep in ("/", "\\")):
+            return body[drive.end():]
+    return body
+
+
+def _authority_has_nonport_colon(portless: str) -> bool:
+    """URL authority（已剥端口）是否含**非端口**冒号（IPv6 结构冒号除外，镜像 reason 轴跨段逻辑）。"""
+    if portless.startswith("[") and portless.endswith("]"):
+        try:
+            ipaddress.IPv6Address(portless[1:-1])
+        except ValueError:
+            pass
+        else:
+            return False
+    return ":" in portless or decode_chain_any(portless, lambda form: ":" in form)
+
+
+def _has_path_credential_shape(form: str) -> bool:
+    """
+    整条路径（某一解码形态）是否呈凭据（#329 A1）/ Credential-shaped path form.
+
+    - **锚定 URL**（``^scheme://``）才按 authority/rest 拆分：authority 不剥盘符、剥 ``:\\d+$`` 端口后
+      做跨段复核（authority 非端口冒号 + rest 含 ``@``，覆盖 ``https://alice%3Ahunter2/x%40example.com``）；
+      rest 先尝试可信盘符剥离（``file:///C:/repos/file%40x`` 不得误遮）。
+    - 非 URL（含**中间**出现 ``://`` 的路径）按可信盘符剥离后的整值判：``plugins/alice.../x=https://...``
+      的前缀凭据不会被 scheme 分支吞掉。
+    """
+    if _URL_FORM_RE.match(form):
+        _, remainder = form.split("://", 1)
+        cut = len(remainder)
+        for marker in ("/", "?", "#"):
+            pos = remainder.find(marker)
+            if 0 <= pos < cut:
+                cut = pos
+        authority, rest = remainder[:cut], remainder[cut:]
+        if _has_segment_credential_shape(authority):
+            return True
+        rest_body = _strip_path_drive(rest)
+        if _has_segment_credential_shape(rest_body):
+            return True
+        portless = re.sub(r":\d+$", "", authority)
+        if _authority_has_nonport_colon(portless):
+            return decode_chain_any(rest, lambda f: "@" in f)
+        return False
+    return _has_segment_credential_shape(_strip_path_drive(form))
 
 
 def escape_unsafe_chars(text: str, *, json_safe: bool = False) -> str:
@@ -363,11 +531,13 @@ def _is_credential_segment(segment: str, *, authority_context: bool) -> bool:
     """
     段是否携带凭据 / Whether a path segment carries credentials.
 
-    判定（#263 四轮）：percent-decode 后命中 ``user:secret@``；或该段处于 URL **authority** 位置（紧跟
-    scheme 残形段，如 ``x=https:``）且含 ``@``——PAT / username-only 的 ``TOKEN@host`` 也算凭据，
-    而路径里的普通 ``@``（``file:///home/alice@corp/repo.git``、``repo@2.git``）保留。
+    判定（#329 起）：任一 ``percent-decode → NFKC`` 形态命中 userinfo（``user:secret@``）或 scp-like
+    （``user@host:path``，含 user 位 PAT）；控制字符邻接 / 段内空白 / 全角冒号等混合形态同样覆盖。
+    或该段处于 URL **authority** 位置（紧跟 scheme 残形段，如 ``x=https:``）且含 ``@``——PAT /
+    username-only 的 ``TOKEN@host`` 也算凭据，而路径里的普通 ``@``（``file:///home/alice@corp/repo.git``、
+    ``repo@2.git``）保留。
     """
-    if _USERINFO_SEGMENT_RE.search(unquote(segment)) is not None:
+    if decode_chain_any(segment, _has_segment_credential_shape):
         return True
     return authority_context and "@" in segment
 
@@ -390,7 +560,16 @@ def sanitize_path_for_diagnostics(path: str) -> str:
     合法 kebab / 普通路径（含 ``alice@corp``、Windows 路径）逐字保留。
     """
     escaped = escape_unsafe_chars(path)
+    if escaped != path and decode_chain_any(escaped, _has_path_credential_shape):
+        # 控制字符转义会引入 `\` 并被当成段边界（`alice:pw\x01@host`）→ 段判据会被拆开；
+        # 转义后先整值判一次，命中即整值占位（不保留结构，优先不泄漏）。
+        return REDACTED_GIT_SOURCE
     if not any(marker in escaped for marker in ("@", "?", "#")):
+        # #329 A1：字面 marker 缺失不等于安全——percent / NFKC / 多层编码可能在任一解码形态现形
+        # （userinfo / scp-like / 轮数耗尽仍残留 `%`）。整值 fail-closed（路径语境谓词避免 drive/URI
+        # 结构冒号误判）；整值占位统一为 `REDACTED_GIT_SOURCE`。
+        if decode_chain_any(escaped, _has_path_credential_shape):
+            return REDACTED_GIT_SOURCE
         return escaped
     parts = re.split(r"([/\\])", escaped)
     out: list[str] = []
@@ -402,7 +581,7 @@ def sanitize_path_for_diagnostics(path: str) -> str:
             continue
         if tail_masked:
             if part:
-                out.append("<redacted-source>")
+                out.append(REDACTED_SOURCE_SEGMENT)
             continue
         if not part:
             out.append(part)
@@ -410,12 +589,12 @@ def sanitize_path_for_diagnostics(path: str) -> str:
         cut = min((pos for pos in (part.find("?"), part.find("#")) if pos >= 0), default=-1)
         head = part[:cut] if cut >= 0 else part
         if _is_credential_segment(head, authority_context=authority_next):
-            out.append("<redacted-source>")
+            out.append(REDACTED_SOURCE_SEGMENT)
             tail_masked = cut >= 0
             authority_next = False
             continue
         if cut >= 0:
-            out.append(head + "<redacted-source>")
+            out.append(head + REDACTED_SOURCE_SEGMENT)
             tail_masked = True
             authority_next = False
             continue

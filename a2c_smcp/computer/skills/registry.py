@@ -35,6 +35,7 @@ Single-threaded asyncio within one Computer process — no locking.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,6 +86,14 @@ class SkillRegistry:
     def __init__(self) -> None:
         self._entries: dict[str, _RegistryEntry] = {}
         self._source_conflicts: list[SourceConflict] = []
+        # #317：单调修订号——只在**真实**变化（新增/引用变化/孤儿翻转/移除）时 +1。
+        # 供刷新轮判断「本轮是否真的改了 registry」；`register_or_update` 的无变化刷新不递增。
+        self._revision: int = 0
+
+    @property
+    def revision(self) -> int:
+        """单调修订号 / Monotonic revision bumped only on real registry changes."""
+        return self._revision
 
     def _validated_name(self, ref: A2CSkillRef, *, op: str) -> str | None:
         """
@@ -145,6 +154,7 @@ class SkillRegistry:
                 return False
             logger.debug("SkillRegistry recovered orphaned skill via register name=%r", name)
         self._entries[name] = _RegistryEntry(ref=ref, orphaned=False)
+        self._revision += 1
         return True
 
     def update(self, ref: A2CSkillRef) -> bool:
@@ -161,7 +171,12 @@ class SkillRegistry:
         if name not in self._entries:
             logger.error("SkillRegistry.update skipped: name %r not registered (use register for new skills)", name)
             return False
+        existing = self._entries[name]
+        if not existing.orphaned and existing.ref == ref:
+            # 无变化刷新（连接/start 触发的重复物化）不递增 revision——避免虚假 update_skills 通知。
+            return True
         self._entries[name] = _RegistryEntry(ref=ref, orphaned=False)
+        self._revision += 1
         return True
 
     def register_or_update(self, ref: A2CSkillRef) -> bool:
@@ -254,6 +269,7 @@ class SkillRegistry:
             return False
         if not entry.orphaned:
             entry.orphaned = True
+            self._revision += 1
             logger.debug("SkillRegistry marked orphan name=%r", name)
         return True
 
@@ -263,12 +279,40 @@ class SkillRegistry:
         if entry is None or not entry.orphaned:
             return False
         entry.orphaned = False
+        self._revision += 1
         logger.debug("SkillRegistry recovered orphan name=%r", name)
         return True
 
     def unregister(self, name: str) -> bool:
         """彻底移除一个 SKILL（孤儿与活跃皆可）/ Remove a SKILL entirely (active or orphaned)."""
-        return self._entries.pop(name, None) is not None
+        removed = self._entries.pop(name, None) is not None
+        if removed:
+            self._revision += 1
+        return removed
+
+    def active_names_for_source(self, predicate: Callable[[str], bool]) -> set[str]:
+        """按 source 谓词取**活跃、非孤儿**的 name 集合（#317 per-source 孤儿对账用）。
+
+        谓词由调用方提供；mcp 源应使用**精确相等** ``source == f"mcp:{bundle_id}"``（前缀会误伤
+        ``mcp:srv2`` 之于 ``mcp:srv``）。
+        """
+        return {
+            name
+            for name, entry in self._entries.items()
+            if not entry.orphaned and predicate(str(entry.ref.get("source", "") or ""))
+        }
+
+    def all_names_for_source(self, predicate: Callable[[str], bool]) -> set[str]:
+        """按 source 谓词取**全部注册**（含孤儿）的 name 集合（#317 移除对账用）。
+
+        成功全量列表中缺席的技能须 **移除**（unregister），已孤儿条目同样适用——否则它们会在后续
+        重连时被误当作「可恢复孤儿」。
+        """
+        return {
+            name
+            for name, entry in self._entries.items()
+            if predicate(str(entry.ref.get("source", "") or ""))
+        }
 
     # ── 读取 / lookup（返回深拷贝，调用方可安全改写）──────────────────────
     def resolve(self, name: str) -> A2CSkillRef | None:

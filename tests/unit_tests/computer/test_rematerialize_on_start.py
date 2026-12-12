@@ -54,7 +54,7 @@ _SPAWNED: list[_RecordingClient] = []
 def _patch_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     _SPAWNED.clear()
 
-    def factory(config: StdioServerConfig, message_handler: Any = None) -> _RecordingClient:
+    def factory(config: StdioServerConfig, message_handler: Any = None, **kwargs: Any) -> _RecordingClient:
         client = _RecordingClient(config, message_handler)
         _SPAWNED.append(client)
         return client

@@ -20,6 +20,9 @@ Integration test for AS-40: registrability of a FastMCP-style Skills Provider ov
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -49,9 +52,7 @@ async def _booted_computer(tmp_path: Path) -> AsyncIterator[Computer]:
     await manager.astart_all()
 
     comp = Computer(name="comp-fastmcp-itest", skill_home=tmp_path / "home", auto_connect=False, auto_reconnect=False)
-    comp.mcp_manager = manager  # type: ignore[assignment]
-    comp._skill_home = tmp_path / "home"
-    comp._skill_home.mkdir(parents=True, exist_ok=True)
+    comp.attach_mcp_manager(manager)
     try:
         yield comp
     finally:
@@ -116,3 +117,103 @@ async def test_mf03_covered_child_with_source_meta_not_double_materialized(tmp_p
         assert (pkg / "SKILL.md").is_file()
         assert (pkg / "reference.md").is_file()
         assert (pkg / "notes" / "extra.md").is_file()
+
+
+# ===========================================================================
+# #317 生命周期触发（A）：boot 后 start / stop / restart / keepalive 死亡
+# ===========================================================================
+@asynccontextmanager
+async def _lifecycle_computer(tmp_path: Path) -> AsyncIterator[tuple[Computer, MCPServerManager]]:
+    """Computer + 已 attach 的 manager（**连接前**装好生命周期回调）。"""
+    assert _FIXTURE.exists(), f"fixture missing: {_FIXTURE}"
+    params = StdioServerParameters(command=sys.executable, args=[str(_FIXTURE)])
+    cfg = StdioServerConfig(name=_SERVER_NAME, server_parameters=params)
+    manager = MCPServerManager(auto_connect=False, auto_reconnect=False)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    comp = Computer(
+        name="comp-fastmcp-lifecycle",
+        skill_home=home,
+        auto_connect=False,
+        auto_reconnect=False,
+    )
+    comp.attach_mcp_manager(manager)  # 公共路径：解析 SKILL Home + 安装 lifecycle callback
+    await manager.ainitialize([cfg])
+    try:
+        yield comp, manager
+    finally:
+        await manager.astop_all()
+
+
+async def _settle_skill_refresh(comp: Computer) -> None:
+    while True:
+        task = comp._skill_refresh_task
+        if task is None or task.done():
+            return
+        await task
+
+
+@pytest.mark.anyio
+async def test_mf04_boot_then_start_discovers_without_list_changed(tmp_path: Path) -> None:
+    """本单主判据：boot 时不启动（无活跃 client），显式 start 即可发现——provider 不发 list_changed。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        assert comp.get_skills() == [], "boot 时未连接 → 不应有技能"
+
+        outcomes = await manager.astart_clients_batch([_SERVER_NAME])
+        assert outcomes[0].error is None
+        await _settle_skill_refresh(comp)
+
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL]
+
+
+@pytest.mark.anyio
+async def test_mf05_stop_orphans_restart_recovers_remove_orphans(tmp_path: Path) -> None:
+    """stop → 孤儿（get_skills 排除、条目保留）；restart → 恢复；remove → 再次孤儿。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        await manager.astart_all()
+        await _settle_skill_refresh(comp)
+        assert comp.skill_registry.resolve(_EXPECTED_SKILL) is not None
+
+        await manager.astop_client(_SERVER_NAME)
+        assert comp.get_skills() == []
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL), "断开必须标孤儿而非删除"
+
+        await manager.astart_client(_SERVER_NAME)
+        await _settle_skill_refresh(comp)
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL], "重连且仍声明 → 恢复"
+
+        await manager.aremove_server(_SERVER_NAME)
+        assert comp.get_skills() == []
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL)
+
+
+@pytest.mark.anyio
+async def test_mf06_keepalive_death_orphans_then_start_recovers(tmp_path: Path) -> None:
+    """kill 子进程 → 状态收敛 error → 孤儿；宿主再次 start（start-on-dead）→ 真正重连并恢复。"""
+    async with _lifecycle_computer(tmp_path) as (comp, manager):
+        await manager.astart_all()
+        await _settle_skill_refresh(comp)
+        assert comp.skill_registry.resolve(_EXPECTED_SKILL) is not None
+
+        client = manager._active_clients[_SERVER_NAME]
+        pids = set(getattr(client, "_child_pids", set()))
+        assert pids, "stdio 子进程 PID 应已被跟踪"
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+
+        # #317：真实 kill → stdio read stream EOF → stdio client 的 EOF tap 驱动状态机收敛到 error
+        # （不得依赖测试手工 aerror）。等待收敛后断言孤儿链路与 start-on-dead 重连。
+        for _ in range(200):
+            if getattr(client, "state", None) == "error":
+                break
+            await asyncio.sleep(0.05)
+        assert client.state == "error", "真实子进程退出应收敛到 error"
+        assert client.is_session_usable is False, "死者不得再被判为可用"
+
+        assert comp.get_skills() == [], "keepalive 死亡 → 该 source 技能孤儿（get_skills 排除）"
+        assert comp.skill_registry.is_orphan(_EXPECTED_SKILL)
+
+        # start-on-dead：旧实现会假成功早退；#317 修复后必须真重连并重新发现
+        await manager.astart_client(_SERVER_NAME)
+        await _settle_skill_refresh(comp)
+        assert [s["name"] for s in comp.get_skills()] == [_EXPECTED_SKILL], "重连后技能恢复"

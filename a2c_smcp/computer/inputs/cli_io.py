@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from a2c_smcp.computer.mcp_clients.model import PickStringOption
 from a2c_smcp.computer.utils import console as console_util
+from a2c_smcp.computer.utils.display import display_text
 from a2c_smcp.computer.utils.optional_deps import require_cli_dependency
 
 if TYPE_CHECKING:
@@ -89,13 +90,15 @@ async def ainput_pick(
     if not options:
         return [] if multi else ""
 
-    table_cls = require_cli_dependency("rich.table").Table
-    table = table_cls(title=message)
+    Table = require_cli_dependency("rich.table").Table  # noqa: N806 - 保持与 rich 同名，AST 守卫据此识别
+    # `message` 由调用方按 input 定义拼出（``.tfrobot/mcp.json`` / plugin 声明面，可随仓库分发），
+    # 标签同样来自声明面——两者都可能含 ``[/]``，未转义时 rich 直接抛 MarkupError（#310）。
+    table = Table(title=display_text(message))
     table.add_column("#", justify="right")
     table.add_column("Option", overflow="fold")
     for idx, opt in enumerate(options):
-        table.add_row(str(idx), opt.label if isinstance(opt, PickStringOption) else opt)
-    console_util.console.print(table)
+        table.add_row(display_text(idx), display_text(opt.label if isinstance(opt, PickStringOption) else opt))
+    console_util.console.print(table)  # markup-safe: 单元格已逐格过 display_text；table 是 Table 对象
 
     tip = "输入序号，多个用逗号分隔" if multi else "输入序号"
     if default_index is not None and 0 <= default_index < len(options):

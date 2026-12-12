@@ -80,7 +80,7 @@ import uuid
 import zipfile
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -89,9 +89,11 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from mcp.types import BlobResourceContents, ReadResourceResult, Resource, TextResourceContents
 
+from a2c_smcp.computer.mcp_clients.skill_enumeration import SkillResourceEnumeration
 from a2c_smcp.computer.settings.schema import is_valid_marketplace_name
 from a2c_smcp.computer.skills.home import (
     SOURCE_MARKETPLACE,
+    SOURCE_MCP,
     SOURCE_USER,
     marketplace_skill_dir,
     mcp_skill_dir,
@@ -385,6 +387,11 @@ def _content_bytes(content: TextResourceContents | BlobResourceContents) -> byte
     return base64.b64decode(content.blob)
 
 
+# #317：单子资源 ``resources/read`` 的上界。MCP ClientSession 无读超时——一个挂死的 server
+# 不能永久占住刷新单飞锁（验收「不出现永久阻塞」）。超时按物化失败处理：只删临时目录。
+_MATERIALIZE_READ_TIMEOUT = 30.0
+
+
 async def _materialize_resources(
     read_resource: Callable[[str], Awaitable[ReadResourceResult]],
     root_uri: str,
@@ -401,7 +408,7 @@ async def _materialize_resources(
         if not rel:
             continue
         target = _resolved_member_target(dest, rel)
-        result = await read_resource(sub_uri)
+        result = await asyncio.wait_for(read_resource(sub_uri), timeout=_MATERIALIZE_READ_TIMEOUT)
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("wb") as out:
             for content in result.contents:
@@ -521,6 +528,31 @@ def _build_ref(
 
 
 # ── 编排 / orchestration ────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class StageMcpSkillsResult:
+    """一轮 mcp 源物化的结构化结果（#317）。
+
+    Attributes:
+        registered: 本轮成功注册（或刷新）的 name 列表（旧 API 的返回值）。
+        registered_by_source: 每个来源成功注册的 name（供 present/absent 对账）。
+        skipped_sources: 因 ``source_guard`` 失配而整源跳过的 bundle_id。
+        failed_uris: 根级物化/收尾失败的 root URI——调用方须保留这些 URI 对应的既有 active ref
+            （瞬时失败不得误孤儿，且旧包未被破坏）。**例外**（#323 fail-closed）：换入失败且备份回滚
+            也失败时旧包已不在 final，该 name 的 ref 已被本模块立即 unregister，`保留` 对其为 no-op。
+        failed_by_source: #317 B：按 bundle_id 定位的失败明细 ``(root_uri, 脱敏短因由)``。
+            ``source_guard`` 翻转为 SUPERSEDED，不计入此字段（只保留在 ``failed_uris``）。
+        dropped_by_source: #323：因「换入 + 回滚双失败（旧版丢失）」被立即 unregister 的 name
+            （按 bundle_id）；调用方应并入 removed 记账（结构化报告不得漏报实际消失的技能）。
+    """
+
+    registered: list[str]
+    registered_by_source: dict[str, list[str]]
+    skipped_sources: set[str]
+    failed_uris: set[str]
+    failed_by_source: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    dropped_by_source: dict[str, list[str]] = field(default_factory=dict)
+
+
 async def stage_mcp_skills(
     manager: Any,
     registry: SkillRegistry,
@@ -532,6 +564,8 @@ async def stage_mcp_skills(
     """
     枚举并物化 mcp 源 SKILL，注册进 Registry / Enumerate, materialize and register mcp-source SKILLs。
 
+    兼容入口：返回 name 列表（旧签名）。需要 per-source 对账/守卫时用 :func:`stage_mcp_skills_ex`。
+
     :param manager: 提供 ``list_skill_resources(bundle_id)`` 与 ``read_resource(bundle_id, uri)`` 的 MCP 管理器。
     :param registry: 目标 :class:`SkillRegistry`。
     :param home: SKILL Home 绝对根（见 :mod:`~a2c_smcp.computer.skills.home`）。
@@ -539,23 +573,69 @@ async def stage_mcp_skills(
     :param archive_fetch: 归档拉取替身（默认 aiohttp）；便于测试注入。
     :return: 成功注册（或刷新）的 SKILL name 列表 / names successfully registered (or refreshed).
     """
+    result = await stage_mcp_skills_ex(
+        manager,
+        registry,
+        home,
+        bundle_id=bundle_id,
+        archive_fetch=archive_fetch,
+    )
+    return result.registered
+
+
+async def stage_mcp_skills_ex(
+    manager: Any,
+    registry: SkillRegistry,
+    home: Path,
+    *,
+    listing: SkillResourceEnumeration | None = None,
+    bundle_id: str | None = None,
+    source_guard: Callable[[str], bool] | None = None,
+    archive_fetch: ArchiveFetcher | None = None,
+) -> StageMcpSkillsResult:
+    """枚举并物化 mcp 源 SKILL（#317 结构化入口）。
+
+    - ``listing`` 缺省时经 :meth:`SkillResourceEnumeration.from_manager` 获取（旧 manager 自动回退）。
+    - ``source_guard``（同步、每来源调用）：物化前与**每个 SKILL 注册前**各判一次；失配即整源丢弃
+      （不注册、不对账、不记 discovered），杜绝 stop/restart 后旧代际结果复活。
+    - **原子物化**：先写 ``.staging-<run>-<leaf>``，成功后 ``final → .old-<run>`` → ``work → final``
+      → 删旧；失败只删 work，**旧包与旧 registry 不动**（``failed_uris`` 供调用方保留旧 ref）。
+      **例外**（#323 fail-closed）：``work → final`` 与备份回滚**双失败**时旧包滞留 ``.old-*``、
+      ``final`` 缺失 → 立即 unregister 该 name（记入 ``dropped_by_source``），不保留悬空 active ref。
+    """
     fetch = archive_fetch or _default_archive_fetch
-    pairs: list[tuple[str, Resource]] = await manager.list_skill_resources(bundle_id)
+    if listing is None:
+        listing = await SkillResourceEnumeration.from_manager(manager, bundle_id)
+    pairs: list[tuple[str, Resource]] = listing.pairs
 
     by_server: dict[str, list[Resource]] = defaultdict(list)
     for bid, res in pairs:
         by_server[bid].append(res)
 
     registered: list[str] = []
+    registered_by_source: dict[str, list[str]] = {}
+    skipped_sources: set[str] = set()
+    failed_uris: set[str] = set()
+    # #317 B：按 bundle 的失败明细（uris 保持 raw 供对账匹配；message 在记录点单次脱敏）。
+    failed_by_source: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    # #323：按 bundle 的「旧版丢失 → fail-closed unregister」name 记账（供调用方并入 removed 报告）。
+    dropped_by_source: dict[str, list[str]] = {}
     seen_this_run: set[str] = set()  # 本 run 已处理的合成 name，用于真冲突检测（§1.5 保留先到者）
     # 循环变量刻意用 `bid` 而非 `bundle_id`：后者是本函数形参（单 server 过滤器），同名重绑定会让
     # 循环后任何对形参的读取静默拿到「最后一个 server 的 id」。
     for bid, resources in by_server.items():
         # bid = manager 身份键，同时即 SKILL ``<server>`` 段与磁盘路径分组键（skill.md §1.3）。
         # display ``name`` 纯展示、允许碰撞、永不做键——不参与此处任何构造。
+        if source_guard is not None and not source_guard(bid):
+            logger.info("bundle %s changed mid-refresh (guard rejected); skipping source", bid)
+            skipped_sources.add(bid)
+            continue
+        # 清理本进程上次崩溃遗留的临时目录（单写者假设：同一 SKILL Home 由单个 Computer 刷新）。
+        _cleanup_staging_residue(home, bid)
         # #188：先按 URI 前缀归属切分——被其他根覆盖的资源（provider 在非根资源上多声明了
         # _meta.source）不再走根物化路径，日志降级（归属判断优先于 meta 判断）。
         roots, covered = _partition_roots(resources)
+        dropped_this_source: set[str] = set()
         if covered:
             logger.warning(
                 "bundle %s: %d skill:// resource(s) declared as SKILL roots are covered by other roots "
@@ -570,6 +650,11 @@ async def stage_mcp_skills(
                     sanitize_path_for_diagnostics(uri),
                     sanitize_path_for_diagnostics(coverer),
                 )
+        source_names: list[str] = []
+
+        def _record_failure(uri: str, reason: str, _bid: str = bid) -> None:
+            failed_by_source[_bid].append((uri, reason))
+
         for res in roots:
             meta = dict(getattr(res, "meta", None) or {})
             mode = meta.get("source")  # _partition_roots 已保证 ∈ _MCP_SOURCE_MODES
@@ -581,35 +666,147 @@ async def stage_mcp_skills(
                     "skill root URI has no path segment, skipped: %s",
                     sanitize_path_for_diagnostics(root_uri),
                 )
+                failed_uris.add(root_uri)
+                failed_by_source[bid].append((root_uri, "skill root URI has no path segment"))
                 continue
 
-            staged = mcp_skill_dir(home, bid, leaf)
+            # #317 原子物化：唯一 work 目录；失败不触碰既有 final 包。
+            work = mcp_skill_dir(home, bid, f".staging-{uuid.uuid4().hex}-{leaf}")
             try:
-                if mode == "mounted":
-                    _materialize_mounted(meta, staged)
-                elif mode == "archive":
-                    await _materialize_archive(meta, staged, fetch)
-                else:  # resources
-                    subs = [r for r in resources if _is_under(str(r.uri), root_uri)]
-                    await _materialize_resources(partial(manager.read_resource, bid), root_uri, subs, staged)
-            except Exception as e:
-                # #263：与 plugin 级兜底同款——`exc_info=True` 的 traceback 由 logging 直接渲染、无法脱敏。
-                logger.error(
-                    "materialize failed for %s (mode=%s): %s\n%s",
-                    sanitize_path_for_diagnostics(root_uri),
-                    mode,
-                    safe_exception_text(e),
-                    sanitize_text_for_diagnostics(
-                        redact_git_urls_in_text("".join(traceback.format_exception(type(e), e, e.__traceback__)))
-                    ),
-                )
-                shutil.rmtree(staged, ignore_errors=True)
-                continue
+                try:
+                    if mode == "mounted":
+                        _materialize_mounted(meta, work)
+                    elif mode == "archive":
+                        await _materialize_archive(meta, work, fetch)
+                    else:  # resources
+                        subs = [r for r in resources if _is_under(str(r.uri), root_uri)]
+                        await _materialize_resources(partial(manager.read_resource, bid), root_uri, subs, work)
+                except Exception as e:
+                    # #263：与 plugin 级兜底同款——`exc_info=True` 的 traceback 由 logging 直接渲染、无法脱敏。
+                    logger.error(
+                        "materialize failed for %s (mode=%s): %s\n%s",
+                        sanitize_path_for_diagnostics(root_uri),
+                        mode,
+                        safe_exception_text(e),
+                        sanitize_text_for_diagnostics(
+                            redact_git_urls_in_text(
+                                "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                            )
+                        ),
+                    )
+                    failed_uris.add(root_uri)  # 旧包保持原样 → 调用方保留既有 active ref
+                    failed_by_source[bid].append(
+                        (root_uri, f"materialize failed (mode={mode}): {safe_exception_text(e)}")
+                    )
+                    continue
 
-            name = _finalize_and_register(bid, meta, staged, root_uri, home, registry, seen_this_run)
-            if name is not None:
-                registered.append(name)
-    return registered
+                name = _finalize_and_register(
+                    bid,
+                    meta,
+                    work,
+                    root_uri,
+                    home,
+                    registry,
+                    seen_this_run,
+                    source_guard=source_guard,
+                    failed_uris=failed_uris,
+                    record_failure=_record_failure,
+                    dropped_names=dropped_this_source,
+                )
+                if name is not None:
+                    registered.append(name)
+                    source_names.append(name)
+            finally:
+                # CancelledError 不属 Exception：取消落在物化 await 上也必须清掉 `.staging-*`
+                # （成功换入后 work 已不存在，rmtree 是 no-op）。
+                shutil.rmtree(work, ignore_errors=True)
+        if source_names:
+            registered_by_source[bid] = source_names
+        if dropped_this_source:
+            dropped_by_source[bid] = sorted(dropped_this_source)
+    return StageMcpSkillsResult(
+        registered=registered,
+        registered_by_source=registered_by_source,
+        skipped_sources=skipped_sources,
+        failed_uris=failed_uris,
+        failed_by_source=dict(failed_by_source),
+        dropped_by_source=dict(dropped_by_source),
+    )
+
+
+def _cleanup_staging_residue(home: Path, bundle_id: str) -> None:
+    """清理 ``.staging-*`` 并**自愈**两段 rename 的崩溃残留（best-effort）。
+
+    ``_swap_into_place`` 先 ``final → .old-<run>-<final>`` 再 ``work → final``；若进程在两段之间被杀
+    （或回滚失败），``final`` 缺失而唯一旧包滞留在 ``.old-*``。此处按 final 名分组、按 mtime 新→旧：
+    - ``final`` 缺失 → 把**最新**备份 rename 回 final（恢复），其余备份删除；
+    - ``final`` 已存在 → 删除全部遗留备份（已被更新包取代）。
+
+    #323：回滚失败时 registry 侧的旧 ref 已由调用方立即 unregister（fail-closed）；本函数只负责把
+    磁盘备份自愈回 final，**不再**承诺「下一轮自愈注册」——重新声明且物化成功才会重新入册。
+
+    只处理 ``.old-<32hex>-<final>`` 形状；其余目录不碰。单写者假设（同一 SKILL Home 由单个 Computer
+    刷新；多 Computer 共享 home 的磁盘隔离不在 #317 范围）。
+    """
+    bid_dir = home / SOURCE_MCP / bundle_id
+    if not bid_dir.is_dir():
+        return
+    backups: dict[str, list[Path]] = defaultdict(list)
+    for child in bid_dir.iterdir():
+        if not child.is_dir():
+            continue
+        if child.name.startswith(".staging-"):
+            shutil.rmtree(child, ignore_errors=True)
+            continue
+        match = re.fullmatch(r"\.old-([0-9a-f]{32})-(.+)", child.name)
+        if match:
+            backups[match.group(2)].append(child)
+    for final_name, paths in backups.items():
+        final = bid_dir / final_name
+        try:
+            paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:  # pragma: no cover — stat 失败时保持原序
+            pass
+        if final.exists():
+            for stale in paths:
+                shutil.rmtree(stale, ignore_errors=True)
+            continue
+        try:
+            paths[0].rename(final)
+        except OSError as e:  # pragma: no cover — 恢复失败留待下次
+            logger.warning(
+                "failed to recover swap residue %s -> %s: %s",
+                sanitize_path_for_diagnostics(str(paths[0])),
+                sanitize_path_for_diagnostics(str(final)),
+                safe_exception_text(e),
+            )
+            continue
+        for stale in paths[1:]:
+            shutil.rmtree(stale, ignore_errors=True)
+
+
+def _swap_into_place(work: Path, final: Path) -> None:
+    """把已完成的 work 包原子换入 final（POSIX 同文件系统两段 rename）。
+
+    ``final`` 已存在时先改名为 ``.old-<run>``；work→final 失败则回滚。成功后删除旧包。
+    若回滚也失败，``final`` 缺失、旧包滞留 ``.old-*``——调用方（:func:`_finalize_and_register`）
+    必须据此丢弃 registry 旧 ref（#323 fail-closed）；磁盘备份仍由 ``_cleanup_staging_residue`` 后续自愈。
+    """
+    if work == final:
+        return
+    final.parent.mkdir(parents=True, exist_ok=True)
+    backup: Path | None = None
+    if final.exists():
+        backup = final.with_name(f".old-{uuid.uuid4().hex}-{final.name}")
+        final.rename(backup)
+    try:
+        work.rename(final)
+    except Exception:
+        if backup is not None and not final.exists():
+            backup.rename(final)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def _finalize_and_register(
@@ -620,14 +817,34 @@ def _finalize_and_register(
     home: Path,
     registry: SkillRegistry,
     seen_this_run: set[str],
+    *,
+    source_guard: Callable[[str], bool] | None = None,
+    failed_uris: set[str] | None = None,
+    record_failure: Callable[[str, str], None] | None = None,
+    dropped_names: set[str] | None = None,
 ) -> str | None:
-    """读 frontmatter → 真冲突拒绝（落盘前）→ 校正包根目录名 → register/update。失败返回 None。"""
+    """读 frontmatter → 真冲突拒绝（落盘前）→ 注册前代际复核 → 原子换入 → register/update。
+
+    失败返回 ``None``；若失败发生在换入前，work 目录被删除、旧包不动。``source_guard`` 在**同步注册
+    提交前**再判一次：staging 期间 stop/restart 换代会在这里被拦下（不注册、不复活）。
+    ``record_failure``（#317 B）记录 ``(root_uri, 短因由)``；guard 翻转属 SUPERSEDED，只进
+    ``failed_uris`` 不调 ``record_failure``。``dropped_names``（#323）：换入 + 回滚双失败（旧版丢失）
+    而实际被 unregister 的 name 记入该集合，供调用方并入 ``skills_removed``。
+    """
+
+    def _fail(reason: str | None = None) -> None:
+        shutil.rmtree(staged, ignore_errors=True)
+        if failed_uris is not None:
+            failed_uris.add(root_uri)
+        if reason is not None and record_failure is not None:
+            record_failure(root_uri, reason)
+
     skill_md = staged / SKILL_MD
     if not skill_md.is_file():
         logger.error(
             "staged SKILL missing %s, skipped: %s", SKILL_MD, sanitize_path_for_diagnostics(root_uri)
         )
-        shutil.rmtree(staged, ignore_errors=True)
+        _fail(f"staged SKILL missing {SKILL_MD}")
         return None
 
     try:
@@ -639,14 +856,14 @@ def _finalize_and_register(
             sanitize_path_for_diagnostics(root_uri),
             safe_exception_text(e),
         )
-        shutil.rmtree(staged, ignore_errors=True)
+        _fail(f"SKILL.md unreadable: {safe_exception_text(e)}")
         return None
     if not frontmatter.get("name") or not frontmatter.get("description"):
         logger.error(
             "SKILL.md frontmatter missing required 'name'/'description', skipped: %s",
             sanitize_path_for_diagnostics(root_uri),
         )
-        shutil.rmtree(staged, ignore_errors=True)
+        _fail("SKILL.md frontmatter missing required 'name'/'description'")
         return None
 
     try:
@@ -657,7 +874,7 @@ def _finalize_and_register(
             sanitize_path_for_diagnostics(root_uri),
             sanitize_text_for_diagnostics(e.reason),
         )
-        shutil.rmtree(staged, ignore_errors=True)
+        _fail(f"skill name synthesis failed: {sanitize_text_for_diagnostics(e.reason)}")
         return None
 
     # 真冲突（本 run 内两个不同 SKILL 合成同 name）必须在 rename 落盘前拒绝——否则会覆盖先到者的磁盘文件。
@@ -668,22 +885,57 @@ def _finalize_and_register(
             redact_git_urls_in_text(name),
             sanitize_path_for_diagnostics(root_uri),
         )
-        shutil.rmtree(staged, ignore_errors=True)
+        _fail("duplicate synthesized SKILL name within staging run")
         return None
     seen_this_run.add(name)
 
-    # 包根目录名校正为 frontmatter.name（skill.md §4）
+    # #317：同步注册提交前再做一次代际复核——staging 期间 stop/restart 换代 ⇒ 丢弃本包。
+    if source_guard is not None and not source_guard(bundle_id):
+        logger.info(
+            "bundle %s changed before register; discarding staged skill %s",
+            bundle_id,
+            redact_git_urls_in_text(name),
+        )
+        _fail()  # 代际翻转 = SUPERSEDED，不记物化失败
+        return None
+
+    # 包根目录名校正为 frontmatter.name（skill.md §4）；原子换入，失败不破坏旧包。
     final = mcp_skill_dir(home, bundle_id, str(frontmatter["name"]))
-    if final != staged:
-        if final.exists():
-            shutil.rmtree(final, ignore_errors=True)
-        final.parent.mkdir(parents=True, exist_ok=True)
-        staged.rename(final)
+    try:
+        _swap_into_place(staged, final)
+    except Exception as e:
+        if not final.exists():
+            # #323 fail-closed（对齐 rust-sdk ``old_version_lost``）：换入失败且备份回滚也失败 ⇒ final
+            # 缺失、旧包滞留 ``.old-*`` —— registry 里的旧 ref 已悬空（get_skill / read 指向不存在的
+            # 路径），必须立即移除。以文件系统真值为判据，不新增异常类型。合成名 ``mcp:<bundle_id>:<skill>``
+            # 构造上不碰撞（naming.py：bundle_id 原样入段、同 Computer 内唯一），故按 name 直接 unregister
+            # 与 rust 一致，不会误删其它 source 的 ref。
+            logger.error(
+                "atomic swap failed and previous package is gone for %s; dropping registered skill %s (%s)",
+                sanitize_path_for_diagnostics(root_uri),
+                redact_git_urls_in_text(name),
+                safe_exception_text(e),
+            )
+            if registry.unregister(name) and dropped_names is not None:
+                dropped_names.add(name)
+        else:
+            # 回滚成功（或旧包本就存在）：包仍是上一完整版本 → 保留既有 ref（瞬时失败不误删）。
+            logger.error(
+                "atomic swap failed for %s (%s); keeping previous package",
+                sanitize_path_for_diagnostics(root_uri),
+                safe_exception_text(e),
+            )
+        _fail(f"atomic swap failed: {safe_exception_text(e)}")
+        return None
 
     ref = _build_ref(name, bundle_id, frontmatter, meta, final, root_uri)
     # 本 run 已 seen 去重；此处 name in registry 必为跨 run 既存的同一 SKILL → update（刷新/孤儿恢复）
     ok = registry.register_or_update(ref)
-    return name if ok else None
+    if not ok:
+        # 跨源冲突 / 校验失败：包已换入但未注册；保留既有 ref（若有）并报告该 URI。
+        _fail("registry refused registration (name conflict or invalid ref)")
+        return None
+    return name
 
 
 # ── user 源 DropIn（就地发现，不 staging）/ user-source in-place DropIn ────────

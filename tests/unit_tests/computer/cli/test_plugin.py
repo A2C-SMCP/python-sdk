@@ -382,6 +382,34 @@ def test_list_and_info(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     assert plugin_cmd.plugin_info(home, env, "ghost@acme", json_output=True) == 1
 
 
+def test_plugin_list_redacts_hand_edited_pid(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """#313：``installed_plugins.json`` 可手编 —— plugin list 的 table/JSON pid 都走 `<plugin>@<market>` 漏斗。"""
+    home, env = _home(tmp_path), _env(tmp_path)
+    save_installed_plugins(
+        {
+            "version": 1,
+            "plugins": {
+                "glpat-xxx%40host%3Apath@mp": [{"scope": "user", "installPath": "/x"}],
+                "alice:my pw@corp@mp": [{"scope": "user", "installPath": "/y"}],
+                "clean@mp": [{"scope": "user", "installPath": "/z"}],
+            },
+        },
+        home=home,
+    )
+    assert plugin_cmd.plugin_list(home, env, json_output=True) == 0
+    raw = capsys.readouterr().out
+    assert "glpat" not in raw and "alice:my" not in raw and "pw@corp" not in raw
+    ids = {r["id"] for r in json.loads(raw)}
+    assert "<redacted-git-source>@mp" in ids
+    assert "clean@mp" in ids
+
+    assert plugin_cmd.plugin_list(home, env) == 0
+    table_out = "".join(capsys.readouterr().out.split())
+    assert "glpat" not in table_out and "alice:my" not in table_out and "pw@corp" not in table_out
+    assert "<redacted-git-source>@mp" in table_out
+    assert "clean@mp" in table_out
+
+
 def test_list_shows_all_installed_with_enabled_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """v0.3.0：默认 list 列全部已安装（install-only 必须可见）；enabled 列仅显式 true 为 ✓。"""
     home, env = _home(tmp_path), _env(tmp_path)

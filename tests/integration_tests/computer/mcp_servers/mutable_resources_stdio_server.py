@@ -31,9 +31,10 @@ import anyio
 import mcp.types as types
 from mcp.server.lowlevel.server import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import McpError
 
 # 进程内状态（由工具调用驱动）/ in-process state driven by tool calls
-_state: dict[str, object] = {"phase": 0, "skill_body": "initial body"}
+_state: dict[str, object] = {"phase": 0, "skill_body": "initial body", "list_error": False}
 
 _HOST = "itest.mutable.res"
 
@@ -57,6 +58,12 @@ _SET_SKILL_BODY = types.Tool(
     name="set_skill_body",
     description="Rewrite the SKILL.md body (URI set unchanged) and fire resources/updated",
     inputSchema={"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
+)
+
+_SET_LIST_ERROR = types.Tool(
+    name="set_list_error",
+    description="Make resources/list return a JSON-RPC error (connection stays alive) and fire list_changed",
+    inputSchema={"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"]},
 )
 
 
@@ -106,6 +113,11 @@ async def run() -> None:
 
     @server.list_resources()
     async def _list_resources() -> list[types.Resource]:
+        if _state.get("list_error"):
+            # 连接存活下的枚举失败（非断开构造）：JSON-RPC error，供「枚举失败保留缓存」用例驱动。
+            raise McpError(
+                types.ErrorData(code=types.INTERNAL_ERROR, message="forced resources/list error")
+            )
         return build_resources()
 
     @server.read_resource()
@@ -119,7 +131,7 @@ async def run() -> None:
 
     @server.list_tools()
     async def _list_tools() -> list[types.Tool]:
-        return [_SET_PHASE, _SET_SKILL_BODY]
+        return [_SET_PHASE, _SET_SKILL_BODY, _SET_LIST_ERROR]
 
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict | None) -> list[types.TextContent]:
@@ -135,6 +147,11 @@ async def run() -> None:
             # 内容级更新：URI 集合不变，只发 resources/updated（③ 路径的驱动）
             await ctx.session.send_resource_updated(uri=SKILL_MD_URI)  # type: ignore[arg-type]
             return [types.TextContent(type="text", text="skill body updated")]
+        if name == "set_list_error":
+            _state["list_error"] = bool(args.get("enabled", False))
+            # 触发一次 list_changed，让 Computer 重新枚举（枚举本身会按 list_error 返回 JSON-RPC error）。
+            await ctx.session.send_resource_list_changed()
+            return [types.TextContent(type="text", text=f"list_error={_state['list_error']}")]
         return [types.TextContent(type="text", text=f"unknown tool: {name}")]
 
     async with stdio_server() as (read_stream, write_stream):

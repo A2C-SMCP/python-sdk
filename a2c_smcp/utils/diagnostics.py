@@ -27,7 +27,13 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from a2c_smcp.utils.git_url import escape_unsafe_chars, redact_git_urls_in_text, sanitize_text_for_diagnostics
+from a2c_smcp.utils.display_chars import scrub_spoofing_chars
+from a2c_smcp.utils.git_url import (
+    escape_unsafe_chars,
+    redact_git_urls_in_text,
+    sanitize_segment_for_diagnostics,
+    sanitize_text_for_diagnostics,
+)
 from a2c_smcp.utils.logger import truncate
 
 # 连接参数中**值**一律打码的字段（键名保留，便于排障定位）。
@@ -41,7 +47,7 @@ REDACTED_VALUE = "***"
 def pydantic_error_text(
     exc: ValidationError,
     *,
-    sanitize_segment: Callable[[str], str] | None = None,
+    sanitize_segment: Callable[[str], str] | None = sanitize_segment_for_diagnostics,
 ) -> str:
     """
     pydantic 校验失败的安全诊断文本（**不含** ``input_value`` / ``url``）/ Safe text for a ValidationError.
@@ -49,10 +55,12 @@ def pydantic_error_text(
     与 #263 在 ``parse_bundled_server`` 的修法同源：``errors(include_input=False, include_url=False)`` 后只
     拼「loc:type」。``loc`` 段过 :func:`~a2c_smcp.utils.git_url.escape_unsafe_chars`（控制字符 / 孤立代理项）。
 
-    ``sanitize_segment``（#304 item 2）：``loc`` 段可能来自**手编 JSON 的 key**（如 ``extra_forbidden`` 的
-    额外键），可含 userinfo 形态凭据——调用方可注入**段漏斗**（如
-    :func:`~a2c_smcp.computer.settings.recovery.sanitize_marketplace_name`）逐段 fail-closed；缺省不注入
-    （保持既有调用方行为）。散文漏斗按空白分词，无法回收「被空白劈开」的凭据，故须在段级处理。
+    ``sanitize_segment``（#304 item 2 / #322）：``loc`` 段可能来自**手编 JSON 的 key**（如 ``extra_forbidden``
+    的额外键、plugin inputs 的 id / env 键），可含 userinfo 形态凭据。**默认**注入段漏斗
+    :func:`~a2c_smcp.utils.git_url.sanitize_segment_for_diagnostics`（fail-closed 遮蔽凭据段、保留 host /
+    普通字段名）；调用方可注入自己的段漏斗（如
+    :func:`~a2c_smcp.computer.settings.recovery.sanitize_marketplace_name`）或显式传 ``None`` 关闭。
+    散文漏斗按空白分词，无法回收「被空白劈开」的凭据，故须在段级处理。
     """
     errors = exc.errors(include_input=False, include_url=False)
 
@@ -71,23 +79,31 @@ def exception_text(exc: BaseException) -> str:
     """
     任意异常的安全诊断文本（日志 / 结构化错误共用出口）/ Safe diagnostic text for any exception.
 
-    - ``ValidationError`` → :func:`pydantic_error_text`（不触 ``input_value``）；
+    - ``ValidationError`` → :func:`pydantic_error_text`（不触 ``input_value``；``loc`` 段默认走段漏斗
+      :func:`~a2c_smcp.utils.git_url.sanitize_segment_for_diagnostics`，手编 env 键里的**字面** userinfo
+      凭据不逐字回显；percent-encoded / NFKC 全角形态随 #313，#322）；
     - ``SkillSourceError`` → 其消息已在构造期脱敏，按原样取（**不得**二次散文脱敏，会把紧凑 JSON 标点吞成
       乱码——见 :func:`~a2c_smcp.computer.skills.sources.safe_exception_text`）；
     - 其余 → ``redact_git_urls_in_text`` + ``sanitize_text_for_diagnostics``。
+
+    **所有分支**在单一返回处再清 Cf/Zl/Zp（#322）：直连日志 / 结构化错误的消费方没有
+    ``display_exception`` 的后清洗，U+202E 等方向覆写会让日志行后半段倒序显示。展示路径重复清洗是幂等的。
 
     **自身绝不抛**（错误转换在 ``except`` 内运行；二次抛出会顶替原异常）。
     """
     try:
         if isinstance(exc, ValidationError):
-            return pydantic_error_text(exc)
-        # 延迟导入：``computer.skills.sources`` 依赖本模块的同级 utils，模块级导入会引入 utils→computer 的
-        # 层次倒挂（且 sources 的 ``safe_exception_text`` 需要 ``SkillSourceError`` 的构造期脱敏语义）。
-        from a2c_smcp.computer.skills.sources import SkillSourceError, safe_exception_text
+            text = pydantic_error_text(exc)
+        else:
+            # 延迟导入：``computer.skills.sources`` 依赖本模块的同级 utils，模块级导入会引入 utils→computer
+            # 的层次倒挂（且 sources 的 ``safe_exception_text`` 需要 ``SkillSourceError`` 的构造期脱敏语义）。
+            from a2c_smcp.computer.skills.sources import SkillSourceError, safe_exception_text
 
-        if isinstance(exc, SkillSourceError):
-            return safe_exception_text(exc)
-        return sanitize_text_for_diagnostics(redact_git_urls_in_text(str(exc)))
+            if isinstance(exc, SkillSourceError):
+                text = safe_exception_text(exc)
+            else:
+                text = sanitize_text_for_diagnostics(redact_git_urls_in_text(str(exc)))
+        return scrub_spoofing_chars(text)
     except Exception:  # noqa: BLE001 - 错误转换自身不得可抛
         return f"<unprintable {type(exc).__name__}>"
 

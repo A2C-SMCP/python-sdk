@@ -33,7 +33,11 @@ from a2c_smcp.computer.settings.schema import is_valid_marketplace_name
 from a2c_smcp.computer.skills.manifest import read_marketplace_manifest
 from a2c_smcp.utils.git_url import (
     REDACTED_GIT_SOURCE,
+    REDACTED_SOURCE_SEGMENT,
+    credential_like_text,
+    decode_chain_any,
     diagnostic_url_for_display,
+    has_credential_shape,
     sanitize_segment_for_diagnostics,
 )
 from a2c_smcp.utils.logger import get_logger
@@ -210,14 +214,43 @@ def redact_ledger_key(key: object) -> str:
     2. 其余 → 走 **#281 单值/segment 漏斗** :func:`sanitize_segment_for_diagnostics`——它是「单个不可信值」
        的正确原语（先转义控制字符、空白不作 token 边界、scp-like/userinfo 整值 fail-closed，并补 path 轴
        兜住 ``?``/``#`` 尾部）；散文漏斗（``sanitize_text_for_diagnostics``）刻意保留空白与换行，不适用。
+    3. **对漏斗输出再跑 decode-chain（#313）**：percent-decode → NFKC 任一形态呈 userinfo / scp-like
+       （含 >10 层残留转义）即整值占位。判在漏斗**之后**是关键——段/URL 漏斗只认字面 marker，
+       encoded authority / encoded scp-like 只有对输出再判才现形。名字轴
+       :func:`~a2c_smcp.computer.settings.recovery.sanitize_marketplace_name` 与 marketplace list /
+       plugin list / staging 日志等直接消费者**共用**本检查。
 
-    已知边界：**裸 token**（如 ``glpat-…``）不可识别，属既有口径。
+    已知边界：**裸 token**（如 ``glpat-…``，无 ``@``）不可识别，属既有口径；authority 内仅编码
+    ``@``（username-only、无 ``:``）的 URL 形态在名字轴整体 fail-closed（见 CHANGELOG）。
     """
     if not isinstance(key, str):
         return REDACTED_GIT_SOURCE
-    if "://" in key:
-        return diagnostic_url_for_display(key)
-    return sanitize_segment_for_diagnostics(key)
+    shown = diagnostic_url_for_display(key) if "://" in key else sanitize_segment_for_diagnostics(key)
+    # #329 A1：段漏斗对**单个不可信名字**整值掩码时与名字轴语义相同，统一字面。
+    if shown == REDACTED_SOURCE_SEGMENT:
+        return REDACTED_GIT_SOURCE
+    if decode_chain_any(shown, has_credential_shape):
+        return REDACTED_GIT_SOURCE
+    return shown
+
+
+def redact_plugin_id_for_display(pid: str) -> str:
+    """
+    plugin id 的展示值：只脱敏 ``<marketplace>`` 段，保留 ``<plugin>@`` 前缀（#313 共享原语）/
+    Display-safe plugin id ``<plugin>@<marketplace>``.
+
+    pid 形如 ``<plugin>@<marketplace>``；market 段就是账本键（可被手编成携带凭据的串）。整条 pid 交给
+    :func:`redact_ledger_key` 会因含 ``://`` 被判成 URL 而整串占位（丢 plugin 名），故按**第一个** ``@``
+    拆分（plugin 名是严格 kebab，不含 ``@``；market 段可能自带 ``@``，用 rpartition 会切错）后只脱敏
+    market 段。**手编**账本可把凭据样文本塞进 plugin 段 → 同样 fail-closed（``credential_like_text``）。
+
+    marketplace list / plugin list（table + JSON）等账本展示面共用本函数。
+    """
+    plugin, sep, market = pid.partition("@")
+    if not sep:
+        return redact_ledger_key(pid)
+    shown_plugin = REDACTED_GIT_SOURCE if credential_like_text(plugin) else plugin
+    return f"{shown_plugin}@{redact_ledger_key(market)}"
 
 
 def registered_name_for_source(known: Mapping[str, Any], source: object) -> str | None:

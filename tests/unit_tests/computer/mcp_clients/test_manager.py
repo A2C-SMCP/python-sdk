@@ -89,7 +89,7 @@ _DECLARED_TOOLS: dict[str, list[Tool]] = {}
 
 
 # 模拟client_factory函数
-def mock_client_factory(config: MCPServerConfig, message_handler=None) -> MockMCPClient:
+def mock_client_factory(config: MCPServerConfig, message_handler=None, **_kwargs) -> MockMCPClient:  # noqa: ANN001
     # 简化处理：根据配置名称返回不同的工具列表
     # #184：测试 fail-connect 场景
     client: MockMCPClient
@@ -638,7 +638,7 @@ async def test_arefresh_builds_exposed_mapping_coexist_same_tool(manager, monkey
     config1 = create_server_config("duplicate_server1")
     config2 = create_server_config("duplicate_server2")
 
-    def always_duplicate_tool(_, message_handler=None):
+    def always_duplicate_tool(_, message_handler=None, **_kwargs):
         return MockMCPClient([create_mock_tool("duplicate_tool")], message_handler=message_handler)
 
     monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager.client_factory", always_duplicate_tool)
@@ -659,7 +659,7 @@ async def test_astart_client_same_tool_coexist(manager, monkeypatch):
     config1 = create_server_config("duplicate_server1")
     config2 = create_server_config("duplicate_server2")
 
-    def always_duplicate_tool(_, message_handler=None):
+    def always_duplicate_tool(_, message_handler=None, **_kwargs):
         return MockMCPClient([create_mock_tool("duplicate_tool")], message_handler=message_handler)
 
     monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager.client_factory", always_duplicate_tool)
@@ -693,7 +693,7 @@ async def test_astart_all_same_tool_coexist(manager, monkeypatch):
     config1 = create_server_config("dup_server1")
     config2 = create_server_config("dup_server2")
 
-    def always_duplicate_tool(_, message_handler=None):
+    def always_duplicate_tool(_, message_handler=None, **_kwargs):
         return MockMCPClient([create_mock_tool("duplicate_tool")], message_handler=message_handler)
 
     monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager.client_factory", always_duplicate_tool)
@@ -712,7 +712,7 @@ async def test_aadd_or_aupdate_server_same_tool_coexist(manager, monkeypatch):
     await manager.ainitialize([config1])
     await manager.astart_all()
 
-    def duplicate_tool_factory(config: MCPServerConfig, message_handler=None) -> Any:
+    def duplicate_tool_factory(config: MCPServerConfig, message_handler=None, **_kwargs) -> Any:
         return MockMCPClient([create_mock_tool("tool1")], message_handler=message_handler)  # 两 server 都返回 tool1
 
     monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager.client_factory", duplicate_tool_factory)
@@ -758,7 +758,7 @@ async def test_acall_tool_with_vrl_context_injection(manager, monkeypatch):
 
     # 中文: 创建mock客户端，返回带内容的结果
     # English: Create mock client that returns result with content
-    def vrl_test_factory(config: MCPServerConfig, message_handler=None) -> Any:
+    def vrl_test_factory(config: MCPServerConfig, message_handler=None, **_kwargs) -> Any:
         mock_result = CallToolResult(
             content=[TextContent(text="test result", type="text")],
             isError=False,
@@ -826,7 +826,7 @@ async def test_acall_tool_vrl_conditional_on_tool_name(manager, monkeypatch):
     }
     """
 
-    def conditional_vrl_factory(config: MCPServerConfig, message_handler=None) -> Any:
+    def conditional_vrl_factory(config: MCPServerConfig, message_handler=None, **_kwargs) -> Any:
         mock_result = CallToolResult(
             content=[TextContent(text="result", type="text")],
             isError=False,
@@ -896,7 +896,7 @@ async def test_acall_tool_vrl_with_nested_parameters(manager, monkeypatch):
     .options = .parameters.options
     """
 
-    def nested_params_factory(config: MCPServerConfig, message_handler=None) -> Any:
+    def nested_params_factory(config: MCPServerConfig, message_handler=None, **_kwargs) -> Any:
         mock_result = CallToolResult(
             content=[TextContent(text="result", type="text")],
             isError=False,
@@ -961,7 +961,7 @@ async def test_forbidden_tool_excluded_from_duplicate_detection(manager, monkeyp
     detection. 两个 server 都原生暴露同名 ``tool1``，其中一侧 forbid 之后，应能消除 ToolNameDuplicatedError。
     """
 
-    def both_expose_tool1(config: MCPServerConfig, message_handler=None) -> Any:
+    def both_expose_tool1(config: MCPServerConfig, message_handler=None, **_kwargs) -> Any:
         return MockMCPClient([create_mock_tool("tool1")], message_handler=message_handler)
 
     monkeypatch.setattr("a2c_smcp.computer.mcp_clients.manager.client_factory", both_expose_tool1)

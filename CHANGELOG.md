@@ -362,6 +362,10 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Fixed
 
+- **同 URI 多 MCP server 的 SKILL 刷新被全局集合短路（#323，`#317 A` 残余，无 wire 变更）**：
+  `ResourceListChanged` 的 skill 路径此前用**全局** `skill://` URI 并集（source-blind 且根/子资源口径不一）做「集合未变则跳过」——两个 server 共享同一 URI 时，单个 source 的移除/重新声明不改变并集，导致 `mcp:<a>:demo` 陈旧残留或静默缺项（`client:get_skills` 与协议 skill.md §5「成功全量列表为移除权威」不符）。现改为 **list_changed 无条件全量重刷**（对齐 rust-sdk），`server:update_skills` 仍只由统一结算触发（registry 真实变化 / eager 首装 / 惰性首装超时补发，§4.4）；单飞锁与脏位合并保证通知风暴不放大为重复枚举。同时移除已无读取方的 `_skills_cache` 镜像及其派生比较。**成本说明**：list_changed 现在会对全部已连接 mcp 源做一轮枚举+物化（与 rust-sdk 一致）；`archive` 源会在每次通知时重新下载。若后续成为热点，可选优化：per-source 短路（仍以成功全量列表为准）或最小刷新间隔，留作 follow-up。
+- **staging 原子换入回滚失败时 registry 暴露悬空 active ref（#323，对齐 rust-sdk `old_version_lost`）**：
+  `work → final` 失败且备份回滚也失败时，旧包滞留 `.old-*`、`final` 缺失，但旧 ref 仍可被判为活跃（`get_skill` / 资源读取指向不存在路径，直到下一轮磁盘自愈）。现置为 **fail-closed**：`final` 缺失即立即 `unregister` 该 name（其它 skill 不受影响），下一轮成功 staging 重新入册。
 - **enable 失败回滚未恢复「操作前状态」，且失败不结构化（#289，对齐 [protocol#83](https://github.com/A2C-SMCP/a2c-smcp-protocol/issues/83) / [Discussion #82](https://github.com/A2C-SMCP/a2c-smcp-protocol/discussions/82) 裁决 C，镜像 rust-sdk#306）**：
   `plugin enable` 失败时此前只保证恢复本 scope 的 `enabledPlugins` raw 值，不判定合并视图、不清理 register
   失败的 server、且 register / staging 阶段的裸异常会以 traceback 逃出 CLI。现按 runtime-contract §2.4 对齐：
@@ -473,6 +477,22 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Changed
 
+- **依赖升级：`python-socketio>=5.17.0` / `python-engineio>=4.14.0`（#318，[#201](https://github.com/A2C-SMCP/python-sdk/issues/201) A/C 上游修复）**：
+  此前仅约束 `python-socketio (>=5.13.0,<6.0.0)`，lock 为 socketio 5.14.3 / engineio 4.12.3（**不含**上游 A/C
+  修复）；现双下限 `python-socketio (>=5.17.0,<6.0.0)` + `python-engineio (>=4.14.0,<5.0.0)`，lock 升至
+  socketio **5.19.0** / engineio **4.15.2**。
+  - **行为变化（provider 异常可见性）**：`get_connection_auth` 的异常不再被上游吞成约 1 秒后的空消息
+    `ConnectionError`，而是包装为 `ConnectionError('Connect handler failed: ...')`——仍是 socketio
+    `ConnectionError`，重连/自愈语义不变，仅错误可见性提升；provider「异常消息不得内嵌 token/secret」契约不变。
+  - 无 wire/事件/协议版本变更。`utils/reconnect.py` 依赖的上游私有接缝（`_reconnect_task` /
+    `_reconnect_abort` / `reconnecting_clients` / `_handle_reconnect` append-remove、`retry=False`）
+    已在 5.19.0 逐一复核未变（声明下限 5.17.0）。
+  - 上游 B（socketio#1594：provider 无超时）维持永久拒绝；本单不实现超时，provider 侧自带缓存/超时。
+  - **下游升级须知**：新硬下限 `python-socketio>=5.17.0` 与仍 pin 5.13.0 的嵌入式宿主（如 TFRS 现场）冲突
+    （pip `ResolutionImpossible`）；宽松 pin 的环境会解析到 5.19.x（socketio 的 `Requires-Dist` 再带入
+    engineio>=4.15.1）。下游须显式抬到 `python-socketio>=5.17.0` + `python-engineio>=4.14.0`；异常可见性
+    取决于**实际解析版本**（<4.14 仍会被吞）。5.18/5.19 拉入的 server 行为变化（连接完成前事件、重复连接、
+    connect handler 期间断连）需嵌入式宿主复验。
 - **`enable_plugin` 注入回调成组 + 异常类型统一（#289，嵌入式宿主升级面）**：`register_server` 现要求同时提供
   `existing_bundle_ids` **与** `remove_server`（写后失败必须能运行期摘除本次 attempt 新挂的 server；无摘除需求
   请传 no-op），缺任一即 `PluginInstallError`；enable 阶段异常统一为 `PluginInstallError`（此前可能原样抛
@@ -883,6 +903,71 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 - 引用语义不变：`installedPlugins` ∪ `enabledPlugins` 键、`@<name>` 后缀匹配、true/false 均算、层并集去重；
   不新增错误码。
 
+### Fixed（#317 MCP 源 SKILL 生命周期发现，mirror rust-sdk#308；协议 protocol#87/PR#89）
+
+- **MCP 源 `skill://` 不再只在 boot / `list_changed` 发现**：`start`/`restart`/首次连接提交即触发
+  scoped 物化（provider 无需发 `list_changed`）；`client:get_skills` 对「已连接但尚未枚举」的 source
+  做**有界**惰性发现（15s；超时返回当前活跃集合、不清空既有 refs，并在该轮完成后补发
+  `server:update_skills`）。只覆盖已连接 source，不启动未连接 server。
+- **stdio 传输死亡真实收敛（#317 复审 🔴1）**：stdio read stream 增加 EOF/关闭 tap——子进程被 kill/退出时
+  置传输死标记并驱动既有 `_aconverge_unexpected_exit` 到 `error`（`is_session_usable` 立即为假）；
+  `astart` 对在册但已死的 client 出册并兜底发一次幂等 `unavailable`（标孤儿），再重建，不再假成功。
+- **URI 集合比较以 Registry 实时活跃投影为准（#317 复审 🔴2）**：每轮刷新（含 lifecycle/lazy/失败）后
+  同步 URI 缓存；`list_changed` 比较不再依赖可能陈旧的独立缓存——成功列表移除后同 client 重新声明可重装。
+- **移除 ≠ 孤儿（skill.md §5 最终语义）**：
+  - **移除**：只有「该 source **成功完成的全量列表**」中缺席的技能 → `unregister`（含已孤儿条目）；
+    重连不恢复，必须重新出现在成功列表才重装。磁盘包保留（物理清理由 SDK 策略）。
+  - **孤儿**：仅**确认断开**（显式 stop / keepalive-transport 关闭 / remove 停摘段）→ `mark_orphan`
+    （不删）；`get_skills` 排除。**去抖窗口 = 0ms（确认断开即标记，文档化）**；重连（restart /
+    stop→start / 重建 transport）成功枚举且仍声明 → 恢复。
+  - **能力缺失**（未声明 `resources`）与**枚举失败**（RPC 错误 / 超时 / 翻页上限）均**不是成功列表**
+    → 保留既有 refs，不移除、不孤儿，`get_skill` 仍成功；仅 SDK-local 诊断。
+  - 删除「未出现在枚举快照的来源 → 孤儿」兜底：未枚举来源不构成移除/孤儿依据。
+- **通知**：移除/变更 → 轮末 `mark_dirty`（既有 300ms debouncer）→ `server:update_skills`；
+  **eager 首装成功**无条件通知（即使集合未变；仅在册即存在 Socket.IO 客户端时登记，纯本地 CLI 不扰动
+  prompt），`_restage_mcp_skills` 入口同样把 `outcome.notify` 转为 `mark_dirty`（boot/调用方不吞）；
+  **lazy 超时**的补发绑定被超时轮次实际覆盖的来源，完成轮无论是否变化均补发；失败轮的部分 registry
+  变更也补发。`attach_mcp_manager` 解绑旧 manager 的 lifecycle callback（旧 manager 关闭归宿主）并在
+  SKILL Home 未解析时按公共路径解析。
+- **并发/代际**：刷新单飞 + per-source `(client, generation)` 守卫；失配丢弃 staging 结果，stop/restart
+  后不复活旧来源。惰性 `get_skills` 对同一 client 已枚举失败的来源冷却 30s（不每次吃满 15s）；
+  lifecycle/通知触发的后台轮次仍会重试。单技能物化失败经 `failed_uris` 保留旧 ref。
+- **前置修复**：`astart` 对在册但不可用的 client 不再假成功早退（出册后重新 spawn）；
+  per-bundle stop epoch 拒绝 stop 后 detached OAuth 的 late commit；mcp 源物化改为**临时目录 + 原子
+  换入**，失败不破坏既有包，并在下次刷新时自愈两段 rename 的崩溃残留（`.old-*` → final）；单子资源
+  `resources/read` 设 30s 上限，挂死 server 不永久占住刷新单飞锁。
+- **边界**：多 Computer 共享同一 `skill_home` 同 bundle 的磁盘 staging 隔离/文件锁不做（单写者假设；
+  registry/事件/任务仍按 Computer 实例隔离，共享同一 manager 不支持）。公共结构化刷新结果见下节（B）。
+  若未来新增 MCP 传输层自动重连，再评估孤儿去抖窗口。
+- **已知上游限制**：Python `mcp` stdio reader 在 EOF 时正常返回、不会取消 host task，故真实子进程
+  被杀后 keep-alive 不会被动收敛；测试以真实状态机迁移 `aerror()` 覆盖孤儿链路。
+
+### Added（#317 B 公共结构化 MCP SKILL 刷新结果）
+
+- **公共异步 API**：`Computer.arefresh_mcp_skills()`（全量）/ `Computer.arefresh_mcp_skills_for(bundle_id)`
+  （定向）等待完成并返回 `SkillRefreshResult`——宿主可区分成功空集 / 完整成功 / 部分失败 / 整体失败 /
+  `UNAVAILABLE` / `SUPERSEDED`，错误按 `bundle_id` 定位（`SkillServerRefresh.materialization_failures`
+  含 URI 与已脱敏短因由）。仅覆盖 `mcp:` 源；user / marketplace 不动。与后台生命周期刷新共用单飞锁
+  （串行），集合变化时经既有 debouncer 发 `server:update_skills`。
+- **状态口径**（与 rust-sdk PR #311 一致）：`NO_RESOURCES_CAPABILITY` 计为 completed（「该 source 无 SKILL
+  通道」不是刷新失败；per-server 仍如实区分）；枚举失败与**已尝试但会话不可用**（`CLIENT_UNAVAILABLE`）
+  按 `Failed` 计入整体失败；单技能物化失败 → 部分成功；「无成功明细但仍有活跃 ref」→ `SUPERSEDED`
+  （不误报成功空集）。定向刷新**确认不可用**的 bundle → **不枚举**，既有技能按精确 source 标孤儿
+  （文件保留），返回 `INACTIVE` + `SUCCESS_EMPTY`；`INACTIVE` 行只用于该 scoped 分支与全量未尝试的已知
+  来源。**行为差异在 A**：Python 按协议 @be080ac 对能力缺失保留既有 refs（rust #311 会移除），B 不改该行为。
+- **降级与取消**：旧式 duck-typed manager（无详细枚举面）用 staging 的 `registered_by_source` /
+  `failed_by_source` 合成 per-source 行——有成功源 + 物化失败 → `PARTIAL_SUCCESS`，全失败 → 
+  `ALL_SERVERS_FAILED`，不冒充完整成功；无失败时仍按活跃集合报 SUCCESS / SUCCESS_EMPTY，不误报
+  SUPERSEDED。整轮异常（非取消）降级为 PARTIAL_SUCCESS /
+  ALL_SERVERS_FAILED；**孤儿→活跃恢复计入 `registry_changed`**（技能已重新可见，必须补发
+  `server:update_skills`）；`error` 统一 `sanitize_refresh_message`（脱敏 + 统一上限截断），错误日志按
+  #263 先脱敏再附净化 traceback。`CancelledError` 原样传播——锁释放、已提交部分保留，下一轮按成功全量
+  列表收敛；物化阶段取消也会清理 `.staging-*`。公共 API 不加隐藏超时（调用方可自行 `asyncio.wait_for`）。
+- **类型面**：`a2c_smcp.computer` 与 `a2c_smcp.computer.skills` 导出 `SkillRefreshResult` /
+  `SkillRefreshStatus` / `SkillRefreshScope` / `SkillServerRefresh` / `SkillServerOutcome` /
+  `SkillServerOutcomeKind` / `SkillMaterializationFailure`。staging 结果新增 `failed_by_source`
+  （按 bundle 的失败 URI/因由；`failed_uris` 语义不变；代际翻转只进 `failed_uris`，不记物化失败）。
+
 ### Fixed（#304 item 3 settings 路径判据收尾）
 
 - **`readRoots` 改为单一判据（配置期 == 运行期）**：`_validate_read_roots` 去掉前置的「POSIX `/` 或
@@ -1011,10 +1096,156 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   异常侧只留 `strerror`（非 `OSError` 走 `exception_text`），与 `<file>` reason 同源，且转换自身不可抛。
 - **`_inject_inputs_collision_safe` 的 id / env 名过名字漏斗**：input-id 坍缩行不再回显 `alice:pw@mp` 这类
   userinfo 形态 id（干净 id 仍可读）。
-- **边界（另单 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)，v0.5.2）**：`format_settings_errors`
-  对其它字段的 reason 仍原值透传（如 `readRoots[i]` 回显 `invalid path: ... 'alice:pw@mp'`；`<file>` 已由本单收口）；名字轴（`sanitize_marketplace_name`）只判**字面** `@`/`?`/`#`，
-  **percent-encoded**（`alice%3Apw%40mp`）与 **NFKC 全角**（`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态仍逐字回显。
-  与 rust 的展示差异同随该单对齐。
+- **后续收口（[`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)，v0.5.2）**：`format_settings_errors`
+  其它字段的 reason（`readRoots[i]`）与名字轴 **percent-encoded**（`alice%3Apw%40mp`）/ **NFKC 全角**
+  （`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态已在该单统一 fail-closed（decode-chain）；`<file>` 仍由本单收口。
+
+### Fixed（#329 #313 边界硬化：共享原语早退 / username-only / drive 歧义）
+
+- **共享原语编码形态 fail-closed（#329 A1）**：
+  - 无字面 `@`/`?`/`#` 时对 `escape` 后整值跑 `decode_chain_any(_has_path_credential_shape)`
+    （percent → NFKC、userinfo / scp-like、轮数耗尽 fail-closed）。**URL 分支锚定 `^scheme://`**：
+    authority 不剥盘符（`x:pw@host` 单字母用户名不豁免）、剥 `:\d+$` 端口后补跨段复核（authority
+    非端口冒号 + rest 含 `@`，覆盖 `https://alice%3Ahunter2/x%40example.com`）；rest 按可信盘符规则处理
+    （`file:///C:/repos/file%40x` 可读）。非 URL 仅 device / drive-absolute / drive-relative-带分隔符
+    才剥盘符；token **中间**的 `://` 不按 scheme 分支（`plugins/alice.../x=https://...` 前缀凭据仍判）。
+    命中整值 `<redacted-git-source>`。
+  - 带字面 marker 的段级判据升级为 decode-chain（`_has_segment_credential_shape`，**不剥盘符**）：
+    全角冒号（`ａｌｉｃｅ：ｐｗ@host`）、段内空白（`alice:my pw@host`）、字面 scp-like 段
+    （`glpat-xxx@host:path`）、单字母用户名（`x:pw@host`）均段级掩码；控制字符转义引入 `\` 段边界时
+    先整值复核（命中整值占位）。
+  - `REDACTED_SOURCE_SEGMENT` 常量用于段掩码；整值统一 `REDACTED_GIT_SOURCE`
+    （`sanitize_source_path` 不再给整值占位拼 device 前缀；名字轴归一同步）。
+  - staging / validator / manifest / migration / validate 等**全部调用方**一次覆盖；`repo%40v1` /
+    `a%3Ab` / `100%25done` / 普通 `@` path / 干净 drive/URI / 端口 path-`@` / IPv6 等负对照保持可读。
+- **reason 轴 username-only 编码 authority（#329 B1）**：URL authority 解码后含 `@`（字面 userinfo 已被
+  散文漏斗剥离）→ 整 token 占位；`https://glpat-xxx%40host/repo` 在名字轴与 reason 轴**同值均占位**。
+- **drive 歧义（#329 C1）**：保留现状 + 精确正负对照——干净 drive/device 路径可读；同段 ADS /
+  scp-like fail-closed；`x:repos/pw@host` 按路径展示（RFC 3986 userinfo 不允许 `/`，结构上吞不掉合法
+  userinfo）。
+
+### Fixed（#313 settings 展示面 reason 轴 + 名字漏斗编码形态）
+
+- **名字漏斗 decode-chain fail-closed（#313）**：判据下沉到主漏斗 `redact_ledger_key`——**先**走既有
+  段/URL 漏斗（URL 剥字面 userinfo / 丢 query+fragment，段漏斗遮 path 段凭据），**再对漏斗输出**跑
+  `percent-decode → NFKC` 解码链（`decode_chain_any` + `has_credential_shape` = userinfo **或** scp-like；
+  判据关闭 Windows 盘符剥离，避免吃掉 `x:pw@host` 的单字母用户名）：输出任一形态呈 userinfo / scp-like
+  即整值 `<redacted-git-source>`；轮数耗尽且终态仍有残留 `%`（>10 层编码）同样 fail-closed。
+  `alice%3Apw%40mp`、`alice：pw＠mp`、URL authority 编码残留（含 query 里字面 `@` 的干扰形态）、
+  encoded / 全角 scp-like（`glpat-xxx%40host%3Apath`）不再回显；`100%25done` / `repo@2.git` /
+  `alice@corp` 等负对照与字面 userinfo URL（host/path 可读）保持不变。marketplace list / staging 日志等
+  `redact_ledger_key` 直接消费者**共用**同一检查；plugin list 的 `<plugin>@<marketplace>` pid 走
+  `redact_plugin_id_for_display`（plugin 段 credential 判据 + market 段 `redact_ledger_key`），table 与
+  JSON 同口径。
+- **reason 轴单一出口（#313）**：`sanitize_settings_reason` 按引号感知 token 扫描（引号包裹的 repr 值
+  整体成一个 token，**空白劈开的 userinfo 可无损回收**），逐 token 先过散文漏斗、再对输出判同一
+  decode-chain 判据；接入 `format_settings_errors`（非 marketplace）与 `sanitized_marketplace_error`
+  （marketplace report / DEBUG）。只替换值 token，位置 / 字段 / 文案与分隔符保留。`readRoots[i]` 的
+  `invalid path: ... 'alice%3Apw%40host'`、`'alice:my pw@corp'` 与 URL path 段凭据不再上屏；URL path
+  普通 `@`（`file:///home/alice@corp/repo.git`）与 Windows drive/device 路径值
+  （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）保持可读，路径内凭据 / scp-like 与同段 ADS
+  歧义形态 fail-closed。
+- **边界**：reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host`
+  会按路径逐字展示（RFC 3986 userinfo 不允许分隔符；[#329](https://github.com/A2C-SMCP/python-sdk/issues/329)
+  C1 精确测试/文档）。名字轴对 URL 形态（含 username-only 编码 authority）整体 fail-closed 属有意的
+  over-redaction（与 reason 轴 B1 统一）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无
+  decode-chain），展示差异随镜像单对齐。
+
+### Fixed（#310 CLI 展示面 markup 安全全量收口）
+
+- **单一安全出口**（`a2c_smcp/computer/utils/display.py`）：`display_text()` = 方向覆写/零宽/行分隔符
+  → 空格 + 控制字符 → `\xNN` 可见形式（**保留换行与制表符**，多行 tool description 不被压成一行）
+  + rich markup 转义；`display_exception()` = `exception_text` 脱敏（pydantic `input_value` / git URL
+  userinfo 不外泄）+ 方向覆写/零宽清洗 + markup 转义。另提供 `display_width()` 供表格按**可见宽度**
+  对齐（markup 转义引入的反斜杠不占显示宽）。**`repr()` / `str()` 不防 markup**（`console.print(repr("[/]"))`
+  实测同样抛 `MarkupError`），CLI 里 `{pid!r}` / `{name!r}` 形态一并收口。
+- **settings 错误单一 printer**：新增 `emit_settings_errors(errors, *, stream)`，`settings show/get`
+  （stderr）与启动期审批门（stdout）共用同一出口；行构造仍由 `format_settings_errors` 负责（脱敏权威不变），
+  两处各自手写的「循环 + escape」删除。
+- **表格与输入选择器通道**：`Table.add_row` / `add_column`（header / footer）/ `Table(title=|caption=|footer=)`
+  与 `Panel` 的正文 / `title` / `subtitle` 都按 markup 解析（实测 `[/]` 触发同一异常）。`print_status` / `print_tools` / `print_mcp_config` / `plugin list` /
+  `plugin info` / `skill list` 的展示值（server 名、bundle_id、namespace、office_id、账本键、安装路径等）
+  全部过安全出口；**输入选择器 `computer/inputs/cli_io.py` 的表格标题与选项标签**同样收口——其文案来自
+  `.tfrobot/mcp.json` / plugin 声明面，此前含 `[/]` 会让启动期输入渲染直接 traceback。
+- **字面量方括号不再吞内容**：`plugin gc` 的 dangling 行把 reason 包在 `[...]` 里，rich 会把
+  `[marketplace-not-added]` 当未知标签**整段丢弃**（reason 在终端上直接消失）——外层括号与值一并转义。
+- **异常回显**：CLI 里裸 `{e}`（含 `except` 块内 24 处）统一走 `display_exception(e)`；`settings edit`
+  等经 `_err` 呈现的路径只做**脱敏**（`exception_text`），避免 `_err` 内部再 escape 造成双重转义
+  （`[` 变 `\[`）。
+- **凭据不回显（#289 遗留）**：`--auth` / `--headers` 解析失败的文案改为**只报位置与形状**
+  （如「第 1 个键值对缺少 ':'」），不再回显原始片段——旧文案 `无效的键值对: <原始段>` 会把漏写 key 的
+  token 本体直接打到终端，且被上游 `{e}` 再回显一次。
+- **回归锁**：AST 守卫 `tests/unit_tests/computer/cli/test_markup_guard.py` 枚举 CLI 与输入选择器的全部
+  markup 通道（`print` / `console.log` / `add_row` / `add_column` / `Table(title=|caption=|footer=)` /
+  `Panel` 的正文/标题/副标题 / `table.title=` 赋值），安全出口**按导入来源**判定（`html.escape` 之类不算，
+  本地 helper 还要求函数体真的调用了安全出口），新增裸插值即红；
+  真实 sink 用例 `test_markup_safety.py` 覆盖 `[/]` / `[red]` / 反斜杠 / ESC / NUL / 方向覆写向量、
+  账本键、多 scope 前缀、方向覆写、输入选择器与候选列对齐，并配正负对照；
+  `scripts/mutation_cli_markup.py` 变异矩阵 **24/24 KILLED**。
+
+### Fixed（#322 CLI 展示面 hardening 残余）
+
+- **展示面加固收口（#322，#310 复审残余）**：AST 守卫补 `console.rule` / `status` / `input` 三类 markup
+  通道，并按**词法作用域最后一次绑定**判定安全出口（同名 `html.escape` 重绑定不再假绿）；
+  `display_width()` 改按 Rich 实际渲染宽度（`cell_len(Text.from_markup(display_text(value)).plain)`，
+  CJK / 全角 / 组合字符 / 反斜杠转义准确；制表符与多行限制文档化）；新增 `display_repr()` 统一 16 处手写
+  `escape(repr(...))`（repr 先于 markup 转义，#310 的 `escape(x)!r` 顺序缺陷类由此免疫）；
+  `exception_text()` 在**单一返回**处对全部分支清 Cf 族，且 pydantic `ValidationError.loc` 段默认过段级
+  凭据漏斗（`pydantic_error_text` 缺省注入；plugin inputs / manifest 等直连调用方同样受保护）——`server
+  add` 的手编 env 键写成**字面** `https://alice:pw@host` 时 REPL 失败行/日志只显示 `https://host/`
+  （percent-encoded / NFKC 全角形态随 [`#313`](https://github.com/A2C-SMCP/python-sdk/issues/313)）；
+  `display.py` 与 `settings.schema` 的不可见字符判据共享 `utils/display_chars.py` 单一码位表（行为不变，
+  对拍锁定）。
+
+### Fixed（#316 Agent 自动重连使用过期认证凭据）
+
+- **Agent 自动重连凭据刷新（#316，镜像 rust 另案）**：`SMCPAgentClient` / `AsyncSMCPAgentClient` 的
+  `connect_to_server` 此前在连接前**一次性求值** `get_connection_auth()` / `get_connection_headers()` 并把
+  静态 dict 传给 python-socketio；自动重连复用 `connection_auth`，token TTL 到期后重连持续 `auth_failed`
+  → namespace 未连上 → 工具调用抛 `BadNamespaceError`。现改为传 provider **bound method**（callable），由
+  socketio 在**每次连接尝试时**求值：`headers` 每 `connect()` 起点、`auth` 每次成功建立 Engine.IO 连接
+  （namespace CONNECT 之前；未建链不调用）。`**kwargs` 仍在末尾——调用方显式 `auth=` / `headers=` 覆盖优先，
+  且此时 provider 对应方法不再被调用（行为变化）。
+- **重连尝试中传输层异常不再杀死重连**（审查 🔴）：provider 在 `connect()` 内求值（如
+  `get_connection_headers`），可能抛 `TimeoutError` / `httpx.ConnectError` / `aiohttp.ClientError` 等
+  传输层异常——非内建 `ConnectionError` 子类，上游重连循环只吞 `ConnectionError` / `ValueError` ⇒
+  重连线程/任务死亡、永久失联。现 `connect()` 覆写**仅当本次调用来自重连循环且异常属传输族**
+  （`ConnectionError` / `TimeoutError` + `httpx` / `httpcore` / `requests` / `urllib3` / `aiohttp`
+  模块内异常；`utils/reconnect.py` 共享 allow-list）时规整为 socketio `ConnectionError` 让重试继续
+  （次数受 `reconnection_attempts` 控制，缺省 0 = 不限），WARNING 只记 `type(e).__name__`（不带
+  `exc_info`，消息可能含宿主数据）；首连 / 宿主手工连接、裸 `OSError` 的本地错误子类
+  （`FileNotFoundError` / `PermissionError`，重试不会自愈；以及裸 `ssl.SSLError` / `socket.gaierror`
+  这类 DNS/TLS 错误，通常已被 requests/httpx 包装）以及非传输族编程错误（`TypeError` 等）一律原样
+  逃出——可见优于无限静默重试（例外：`RuntimeError` 属既有握手异常族，循环内按 Y10 规整；`ValueError`
+  由上游吞掉后重试）。`in_reconnect_loop` 的启动竞态兜底改用上游
+  `socketio.base_client.reconnecting_clients` 列表按对象身份判定（上游在首拍 `connect()` 前 append、
+  结束/放弃时 remove），消除 sync 侧「负随机延迟 ⇒ 线程在 `_reconnect_task` 赋值前进入 connect」导致的
+  **异常分类**竞态（该启动窗口内宿主 `disconnect()` 的中止语义仍是既有边界，见下）。
+- **`reconnecting_clients` 陈旧条目清理**（审查 🔴）：上游 `_handle_reconnect` 在入口 append、循环结束后
+  remove，但**没有 try/finally**——本单刻意放行的非传输族异常逃出循环会跳过 remove。现
+  `forget_finished_reconnect_task` 在清死任务引用**之前**按对象身份清除该 client 的注册表残留（死任务仍
+  占位 ⇒ 上游不会在此期间启动新循环，顺序安全），杜绝后续手工连接被误判为「重连尝试」（4008 不再还原为
+  `ProtocolVersionError`、传输异常被错误规整）。补 sync + async 确定性回归（真实 `_handle_reconnect` +
+  TypeError 逃出）与三条探针（首连传输异常原样冒出 / 4008 仍归 `ProtocolVersionError` / 注册表已清）。
+- **provider 契约文档化**（`docs/guides/agent-guide.md` + `AgentAuthProvider` / `connect_to_server` docstring）：
+  自定义 provider 示例改为 `get_connection_auth` 返回 `{"token": ...}`（#112 起 headers 不承载连接面鉴权，
+  删除陈旧 `Authorization` 示例）；补求值时机表、「需缓存/自带超时、异常不内嵌 secret、不得回调 client」
+  与**线程/循环语境**（sync 自动重连在 socketio 后台线程、async 在事件循环）契约。
+- **显式 `auth=`/`headers=` 的静态值不会刷新**：覆盖 provider 时该值被 socketio 缓存并在每次自动重连原样
+  复用（等同重新引入本 bug）——文档明示，轮换凭据必须走 provider（callable）。
+- **异常语义按方法 / 路径不同（与上游版本相关）**：`get_connection_headers` 在每次 `connect()` 起点求值——
+  首连异常原样冒出；自动重连循环内仅**传输族**异常被规整（见上），其余（编程错误）逃出。
+  `get_connection_auth` 在上游 Engine.IO 建链处理器内求值、异常**不经过 SDK**：更旧上游（python-engineio
+  4.12.x）下处理器异常被吞，表现为约 1 秒后通用 socketio `ConnectionError`；当前依赖下限（engineio>=4.14 /
+  python-socketio>=5.17）包装重抛为 `ConnectionError('Connect handler failed: ...')`（#316 本身不含依赖升级；
+  升级由 **#318** 同批完成）。两种形态都只废掉当次尝试，下一次重试重新求值。
+- **测试**：真实 wire（强校验当前有效 token 的服务端）sync + async 用例——首连 A → 服务端轮换 B →
+  强制断链 → 重连 CONNECT 携带 B、新 SID 入房重放、工具调用成功（修复前在「等待新 SID」处红）；
+  补「瞬时 provider 失败自愈」「headers 传输异常自愈」用例（失败注入已消费、headers 多次求值，且服务端
+  `on_connect` 观测到首连 `X-Route: r1` → 重连 `X-Route: r2`，钉线上取值而非仅调用计数）；
+  「首次连接 provider 抛错」用例；单测钉 bound method 形态、provider 轮换取值、显式覆盖（provider 不再被
+  急切调用）、`auth=None`、首连异常原生透传、传输族 allow-list 与「循环内非传输族原样逃出」、
+  `reconnecting_clients` 竞态兜底。
 
 ## [0.4.2] - 2026-09-29
 

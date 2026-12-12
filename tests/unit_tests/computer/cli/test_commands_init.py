@@ -257,3 +257,60 @@ def test_format_settings_errors_redacts_enabled_plugin_credential_shapes(
     assert line.startswith("⚠ settings.json[user]: enabledPlugins.")
     for needle in forbidden:
         assert needle not in line, f"未遮蔽 {needle!r}: {line}"
+
+
+# ── #313：reason 轴逐 token 脱敏（字面 / percent / NFKC）─────────────────────
+@pytest.mark.parametrize(
+    ("reason", "secrets"),
+    [
+        ("invalid path: POSIX path must be absolute: 'alice:pw@host'", ("alice:", "pw@")),
+        ("invalid path: POSIX path must be absolute: 'alice%3Apw%40host'", ("alice%3A", "pw%40")),
+        ("invalid path: POSIX path must be absolute: 'ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ'", ("ｐｗ＠",)),
+        # 判据不得把单字母用户名 ``x:`` 当盘符剥掉
+        ("invalid path: POSIX path must be absolute: 'x%3Apw%40host'", ("pw%40",)),
+    ],
+)
+def test_format_settings_errors_redacts_read_roots_reason_userinfo(
+    reason: str, secrets: tuple[str, ...],
+) -> None:
+    """#313：``readRoots[i]`` 的 reason 原值透传此前会回显 userinfo；现按 token 占位、上下文保留。"""
+    line = format_settings_errors(
+        [SettingsValidationError(scope=SettingsScope.USER, field="readRoots[0]", reason=reason)]
+    )[0]
+
+    assert line.startswith("⚠ settings.json[user]: readRoots[0] — invalid path:")
+    for secret in secrets:
+        assert secret not in line, f"未遮蔽 {secret!r}: {line}"
+    assert "<redacted-git-source>" in line
+
+
+def test_format_settings_errors_redacts_marketplace_reason_encoded_userinfo() -> None:
+    """marketplace reason 也覆盖（杀「只改非 marketplace 分支」变异）。"""
+    line = format_settings_errors(
+        [
+            SettingsValidationError(
+                scope=SettingsScope.USER,
+                field="extraKnownMarketplaces.acme.source.url",
+                reason="malformed git url: 'alice%3Apw%40host'",
+            )
+        ]
+    )[0]
+
+    assert "alice%3A" not in line and "pw%40" not in line
+    assert "<redacted-git-source>" in line
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "expected bool, got str",
+        "entry must be '<plugin>@<marketplace>' (strict kebab)",
+        "invalid path: POSIX path must be absolute: '/tmp/alice@corp/x'",
+    ],
+)
+def test_format_settings_errors_reason_negative_controls(reason: str) -> None:
+    """干净 reason 逐字保留（``alice@corp`` 无 ``:`` 前 ``@``，不得误遮）。"""
+    line = format_settings_errors(
+        [SettingsValidationError(scope=SettingsScope.USER, field="readRoots[0]", reason=reason)]
+    )[0]
+    assert reason in line

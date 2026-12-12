@@ -102,3 +102,24 @@ def test_plugin_input_validation_warning_redacts_input_value(tmp_path: Path, cap
     assert "plugin input 定义畸形" in caplog.text
     assert "SECRET-OPTION" not in caplog.text
     assert "validation error(s) in [" in caplog.text
+
+
+def test_plugin_input_validation_warning_redacts_credential_loc_key(tmp_path: Path, caplog) -> None:
+    """#322 终审 🟡5：inputs.json 的额外键可写成 userinfo 形态；WARN 的 loc 段不得回显凭据。"""
+    import logging
+
+    from a2c_smcp.computer.inputs import plugin_pool as plugin_pool_mod
+
+    payload = {"id": "x", "type": "pickString", "options": ["a"], "https://alice:SUPER_SECRET@host": 1}
+    f = _write(tmp_path / "inputs.json", {"inputs": [payload]})
+
+    plugin_pool_mod.logger.addHandler(caplog.handler)
+    caplog.set_level(logging.WARNING, logger=plugin_pool_mod.logger.name)
+    try:
+        assert load_plugin_inputs(f, "p", "mp") == []
+    finally:
+        plugin_pool_mod.logger.removeHandler(caplog.handler)
+
+    assert "plugin input 定义畸形" in caplog.text
+    assert "SUPER_SECRET" not in caplog.text and "alice" not in caplog.text
+    assert "https://host/" in caplog.text

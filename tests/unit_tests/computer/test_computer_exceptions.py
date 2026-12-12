@@ -85,7 +85,7 @@ class _FakeClient:
 def _patch_client_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "a2c_smcp.computer.mcp_clients.manager.client_factory",
-        lambda config, message_handler=None: _FakeClient(config, message_handler),
+        lambda config, message_handler=None, **_kwargs: _FakeClient(config, message_handler),
     )
 
 

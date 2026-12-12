@@ -16,7 +16,7 @@ plugin / settings namespace 作多 namespace 可扩展骨架先行登记（命�
 
 from __future__ import annotations
 
-from a2c_smcp.computer.cli.utils import console
+from a2c_smcp.computer.cli.utils import console, display_repr
 
 # namespace → 一行描述（折叠 help 用，顺序即展示序）/ namespace → one-line description (ordered)。
 NAMESPACES: dict[str, str] = {
@@ -154,6 +154,7 @@ def render_help(namespace: str | None = None) -> None:
         table.add_column("Namespace", style="bold cyan", no_wrap=True)
         table.add_column("Description")
         for name, desc in NAMESPACES.items():
+            # markup-safe: NAMESPACES 是模块内静态字面量（本文件顶部定义）
             table.add_row(name, desc)
         console.print(table)
         console.print("[dim]提示: help <namespace> 查看该组命令；? 重看本表。[/dim]")
@@ -162,11 +163,13 @@ def render_help(namespace: str | None = None) -> None:
     ns = namespace.lower()
     rows = NAMESPACE_COMMANDS.get(ns)
     if rows is None:
-        console.print(f"[yellow]unknown namespace: {namespace!r} (try 'help')[/yellow]")
+        console.print(f"[yellow]unknown namespace: {display_repr(namespace)} (try 'help')[/yellow]")
         return
+    # markup-safe: ns 已按 NAMESPACE_COMMANDS 校验命中（不在表内已于上方 return）
     table = Table(title=f"{ns} commands", header_style="bold magenta")
     table.add_column("Command", style="bold cyan", no_wrap=True)
     table.add_column("Description")
     for cmd, desc in rows:
+        # markup-safe: NAMESPACE_COMMANDS 是模块内静态字面量
         table.add_row(cmd, desc)
     console.print(table)

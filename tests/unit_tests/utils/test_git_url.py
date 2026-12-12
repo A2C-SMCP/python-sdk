@@ -369,6 +369,178 @@ def test_path_sanitizer_masks_windows_credential_segment() -> None:
     assert P("C:\\Users\\alice:PW@host\\repo") == "C:\\Users\\<redacted-source>\\repo"
 
 
+# ── #329 A1：共享原语早退分支的编码形态 fail-closed ─────────────────────────
+@pytest.mark.parametrize(
+    ("dirty", "secret"),
+    [
+        ("plugins/alice%3Apw%40host/repo", "pw%40"),
+        ("plugins/glpat-xxx%40host%3Apath/x", "glpat-xxx"),
+        ("plugins/ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ/x", "ｐｗ"),
+        ("plugins/alice%253Apw%2540host/repo", "pw"),
+    ],
+)
+def test_path_sanitizer_fails_closed_on_encoded_credential_shape(dirty: str, secret: str) -> None:
+    """#329 A1：无字面 ``@``/``?``/``#`` 时，解码链任一形态呈 userinfo / scp-like 即整值占位。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert out == "<redacted-git-source>"
+    assert secret not in out
+
+
+@pytest.mark.parametrize("layers", [9, 10, 11])
+def test_path_sanitizer_deep_percent_layers(layers: int) -> None:
+    """#329 A1：9/10 层在解码链内；11 层轮数耗尽且仍有残留 ``%`` → fail-closed。"""
+    from urllib.parse import quote
+
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    enc = "alice:pw@host"
+    for _ in range(layers):
+        enc = quote(enc, safe="")
+    out = P(f"plugins/{enc}/repo")
+    assert out == "<redacted-git-source>"
+    assert "pw" not in out
+
+
+@pytest.mark.parametrize(
+    "clean",
+    [
+        "plugins/clean/repo",
+        "repo%40v1",  # 编码 @ 但无冒号 → 非 userinfo
+        "a%3Ab",  # 编码冒号但无 @
+        "100%25done",  # 编码 percent 但无凭据关系
+        "alice@corp",  # 路径语境普通 @
+        "C:/repos/alice@corp/x",  # 干净 Windows 路径（既有负对照）
+    ],
+)
+def test_path_sanitizer_keeps_clean_encoded_negatives(clean: str) -> None:
+    """#329 A1 负对照：无凭据形态的编码/普通路径逐字保留（防过度遮蔽）。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    assert P(clean) == clean
+
+
+@pytest.mark.parametrize(
+    ("dirty", "secret", "expected"),
+    [
+        # 全角冒号 + 字面 @（旧 `_is_credential_segment` 正则只认 ASCII `:`）
+        ("plugins/ａｌｉｃｅ：ｐｗ@host/repo", "ａｌｉｃｅ：ｐｗ", "plugins/<redacted-source>/repo"),
+        # 段内空白（旧正则 `[^\s...]` 把 userinfo 劈开）
+        ("plugins/alice:my pw@host/repo", "alice:my pw", "plugins/<redacted-source>/repo"),
+        # 控制字符邻接：转义引入 `\` 段边界 → 整值 fail-closed（不复用结构）
+        ("plugins/alice:pw\x01@host/repo", "alice:pw", "<redacted-git-source>"),
+        # 字面 scp-like 段（旧判据只认 `:` 在 `@` 前的 userinfo）
+        ("plugins/glpat-xxx@host:path/repo", "glpat-xxx", "plugins/<redacted-source>/repo"),
+    ],
+)
+def test_path_sanitizer_masks_mixed_marker_credentials(dirty: str, secret: str, expected: str) -> None:
+    """#329 复审 🔴1：带字面 marker 的混合形态也要在**段级**解码判定并掩码（控制字符整值 fail-closed）。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert out == expected
+    assert secret not in out
+
+
+@pytest.mark.parametrize(
+    "clean",
+    [
+        # 编码 @ 的干净 drive 路径 / 全角 @ 的干净路径（路径语境须剥盘符，不得当 userinfo）
+        "C:\\repos\\file%40x",
+        "C:\\repos\\会议＠北京",
+        # 干净 URI：scheme 冒号不是 userinfo 分隔符
+        "skill://srv/skills/team%40corp/SKILL.md",
+        # file-URI + 盘符 + 编码 @（rest 盘符须剥）
+        "file:///C:/repos/file%40x",
+        # 端口 + path 普通 @ / IPv6（不得误遮）
+        "https://host:8443/repo@2.git",
+        "https://[::1]:8443/team/alice@corp/x",
+    ],
+)
+def test_path_sanitizer_keeps_clean_encoded_drive_and_uri(clean: str) -> None:
+    """#329 复审 🔴2 负对照：干净编码 drive / URI 不得被路径语境判据整值误遮。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    assert P(clean) == clean
+
+
+@pytest.mark.parametrize(
+    ("dirty", "secret"),
+    [
+        ("plugins/x:pw@host/repo", "x:pw"),
+        ("x:pw@host", "x:pw"),
+        ("X:pw@host", "pw"),
+        ("q:secret@host", "secret"),
+        ("C:pw@host", "pw"),
+        ("\\\\server\\share\\x:pw@host", "pw"),
+        ("x:pw%40host", "pw"),
+        ("ｘ：ｐｗ@host", "ｐｗ"),
+        ("https://x:pw%40host/repo", "pw"),
+        ("skill://x:pw%40host/a", "pw"),
+    ],
+)
+def test_path_sanitizer_masks_single_letter_username(dirty: str, secret: str) -> None:
+    """#329 复审 🔴1：段/authority 不得剥盘符——`x:` 是单字母用户名，不是 drive 前缀。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert secret not in out
+    assert "<redacted" in out
+
+
+@pytest.mark.parametrize(
+    "dirty",
+    [
+        "https://alice%3Ahunter2/x%40example.com",
+        "https://alice%3Ahunter2:8443/x%40example.com",
+        "ssh://alice%3Ahunter2/x%40example.com",
+    ],
+)
+def test_path_sanitizer_fails_closed_on_cross_segment_url(dirty: str) -> None:
+    """#329 复审 🔴2a：authority 编码冒号 + rest 编码 @ 的跨段 userinfo 必须 fail-closed。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert "hunter2" not in out
+    assert out == "<redacted-git-source>"
+
+
+@pytest.mark.parametrize(
+    "dirty",
+    [
+        "plugins/alice%3Apw%40host/x=https://host/repo",
+        "plugins/glpat-xxx%40host%3Apath/x=https://host/repo",
+    ],
+)
+def test_path_sanitizer_masks_credentials_before_mid_url(dirty: str) -> None:
+    """#329 复审 🔴2b：token 中间的 `://` 不是 scheme，前缀凭据仍须整值 fail-closed。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert "alice%3A" not in out and "glpat" not in out
+    assert out == "<redacted-git-source>"
+
+
+def test_text_sanitizer_redacts_encoded_path_credentials() -> None:
+    """#329 A1 散文 sink：日志/异常散文里的编码路径 token 同样被占位，可读前缀保留。"""
+    from a2c_smcp.utils.git_url import sanitize_text_for_diagnostics as T
+
+    out = T("failed at plugins/alice%3Apw%40host/repo")
+    assert "pw%40" not in out and "alice%3A" not in out
+    assert out.startswith("failed at ")
+    assert "<redacted-git-source>" in out
+
+
+def test_text_sanitizer_redacts_single_letter_username_path() -> None:
+    """#329 复审 🔴1 散文 sink：`x:pw@host` 路径 token 不得因单字母用户名被漏判。"""
+    from a2c_smcp.utils.git_url import sanitize_text_for_diagnostics as T
+
+    out = T("failed at plugins/x:pw@host/repo")
+    assert "x:pw" not in out
+    assert "<redacted-source>" in out
+
+
 def test_path_sanitizer_escapes_lone_surrogate() -> None:
     from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
 

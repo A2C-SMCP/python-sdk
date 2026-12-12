@@ -34,6 +34,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from socketio import ASGIApp, AsyncServer
+from socketio.exceptions import ConnectionError as SioConnectionError
 
 from a2c_smcp.computer.computer import Computer
 from a2c_smcp.computer.socketio.client import SMCPComputerClient
@@ -153,21 +154,58 @@ async def test_auth_provider_token_rotation_on_auto_reconnect(auth_server: _Auth
 
 
 @pytest.mark.asyncio
+async def test_first_connect_provider_error_surfaces_with_original_message(
+    auth_server: _AuthRecordingNamespace, basic_server_port: int
+) -> None:
+    """#318：首连 provider 异常经 engineio 包装为 socketio ``ConnectionError``，且带出 provider 自己的文案。
+
+    只断言「socketio ``ConnectionError`` + 原文子串」，**不依赖**上游前缀（``Connect handler failed``）——
+    前缀属上游实现细节；文案可见性才是 #318 升级的验收点（旧上游会吞成空消息）。
+    """
+
+    class _ProviderBoom(RuntimeError):
+        pass
+
+    async def provider() -> dict[str, str]:
+        raise _ProviderBoom("signer unavailable (wire #318)")
+
+    client = SMCPComputerClient(computer=MagicMock(spec=Computer), reconnection=False)
+    try:
+        with pytest.raises(SioConnectionError) as excinfo:
+            await client.connect(
+                f"http://localhost:{basic_server_port}",
+                auth_provider=provider,
+                socketio_path="/socket.io",
+                namespaces=[SMCP_NAMESPACE],
+            )
+        assert "signer unavailable (wire #318)" in str(excinfo.value), (
+            "v0.5.2 依赖下限应让 provider 异常文案可见（旧上游会吞成空消息）"
+        )
+        assert auth_server.auth_record == [], "握手 handler 失败 → 服务端不应记录任何 CONNECT"
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_auth_provider_transient_failure_self_heals(auth_server: _AuthRecordingNamespace, basic_server_port: int):
     """验收标准 5（真实 wire）：provider 瞬时失败 → 该次握手失败、socketio 有界重试自愈。
 
     首连成功（Token A）；断网后首个重连握手的 provider 求值抛异常 → 该次握手不产生 CONNECT
     （服务端无记录）→ socketio 有界重试（``reconnection_attempts``）→ 下一次求值返回 Token B
-    → 自愈。已知上游缺陷（provider 异常被吞、错误信息为空，跟踪 #201）不改变本路径的可观测
-    结果：服务端 auth 终值正确、provider 调用序恰为 3 次（首连 + 失败尝试 + 自愈尝试）。
+    → 自愈。v0.5.2 起依赖下限（engineio>=4.14 / python-socketio>=5.17）使该异常以
+    ``ConnectionError('Connect handler failed: ...')`` 可见（仍属 socketio ``ConnectionError``；
+    更旧上游会吞掉异常且消息为空，见 #201）。可见性不改变本路径的可观测结果：服务端 auth 终值正确、
+    provider 调用序恰为 3 次（首连 + 失败尝试 + 自愈尝试）。
 
     Acceptance criterion 5 on the real wire: a transient provider failure fails that handshake
     and self-heals via socketio's bounded retry. First connect succeeds (Token A); after the
     network drop the first reconnect handshake raises in the provider → no CONNECT reaches the
     server → the bounded retry (``reconnection_attempts``) re-evaluates and connects with Token B.
-    The known upstream defects (swallowed provider exceptions, empty error message — tracked in
-    #201) do not change the observable outcome: the server's auth record ends correct and the
-    provider is called exactly 3 times (first connect + failed attempt + self-healed attempt).
+    Since v0.5.2 the declared floors (engineio>=4.14 / python-socketio>=5.17) surface the error as
+    ``ConnectionError('Connect handler failed: ...')`` (still a socketio ``ConnectionError``);
+    the older upstream swallows it with an empty message (#201). Visibility does not change the
+    observable outcome: the server's auth record ends correct and the provider is called exactly
+    3 times (first connect + failed attempt + self-healed attempt).
     """
     provider_calls: list[int] = []
 

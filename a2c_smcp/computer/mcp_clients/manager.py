@@ -9,6 +9,7 @@ import json
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NamedTuple, NoReturn, cast
 
 from mcp.client.session import MessageHandlerFnT
@@ -20,7 +21,10 @@ from a2c_smcp.computer.mcp_clients.auth_error import (
     build_auth_error_result,
     classify_auth_error,
 )
-from a2c_smcp.computer.mcp_clients.base_client import MCPServerNotFoundError
+from a2c_smcp.computer.mcp_clients.base_client import (
+    MCPCapabilityNotSupportedError,
+    MCPServerNotFoundError,
+)
 from a2c_smcp.computer.mcp_clients.http_client import AuthSignal, HttpMCPClient
 from a2c_smcp.computer.mcp_clients.model import (
     A2C_TOOL_META,
@@ -57,6 +61,12 @@ from a2c_smcp.computer.mcp_clients.oauth_types import (
     OAuthProtocolError,
     OAuthStatus,
     default_oauth_options,
+)
+from a2c_smcp.computer.mcp_clients.skill_enumeration import (
+    ClientLifecycleEvent,
+    SkillEnumerationStatus,
+    SkillResourceEnumeration,
+    SkillSourceEnumeration,
 )
 from a2c_smcp.computer.mcp_clients.start_gate import McpStartGate
 from a2c_smcp.computer.mcp_clients.utils import client_factory
@@ -102,6 +112,10 @@ def _parse_server_declared_tool_meta(raw: Any) -> tuple[_ServerDeclaredToolMeta 
 # SKILL 资源枚举翻页安全上界：防御恒非空 cursor（server bug / 恶意）导致的无限循环挂死物化。
 # Pagination safety bound for SKILL enumeration: guard against a never-terminating cursor hanging staging.
 _MAX_SKILL_LIST_PAGES = 1000
+# #317：单个 source 的枚举上界。MCP ClientSession 无读超时（见 base_client 注释），若不设上界，
+# 一个挂死的 server 会永久占住整轮 SKILL 刷新（并让惰性 get_skills 每次都等满 timeout）。
+# Per-source enumeration budget: a wedged server must not hold the whole skill-refresh round forever.
+_SKILL_LIST_SOURCE_TIMEOUT = 30.0
 
 # #179 bounded connect：匿名/恢复路径的 connect 竞速上界（Rust CONNECT_TIMEOUT_SECS）。
 # 交互式路径不套此界——生命周期由 pending flow TTL（10 分钟）+ 取消链约束。
@@ -265,6 +279,21 @@ class CachedToolList(NamedTuple):
     tools: list[Tool]
 
 
+async def _enumerate_skill_pages(client: Any) -> list[Resource]:
+    """完整消费单个 client 的 ``skill://`` 翻页（#317；在 ``wait_for`` 内运行，超时即整体丢弃）。"""
+    results: list[Resource] = []
+    cursor: str | None = None
+    pages = 0
+    while True:
+        page, cursor = await client.list_resources_page(cursor)
+        results.extend(res for res in page if str(res.uri).startswith("skill://"))
+        pages += 1
+        if not cursor:
+            return results
+        if pages >= _MAX_SKILL_LIST_PAGES:
+            raise RuntimeError(f"exceeded {_MAX_SKILL_LIST_PAGES} pages (non-terminating cursor?)")
+
+
 def _client_session_usable(client: MCPClientProtocol | None) -> bool:
     """客户端**传输层会话**是否处于连接态（缓存复用的前置条件之一，#222）。
 
@@ -336,6 +365,7 @@ class MCPServerManager:
         oauth_credential_store: OAuthCredentialStore | None = None,
         materializer: MaterializeFunc | None = None,
         mcp_start_concurrency: int | None = None,
+        client_lifecycle_callback: Callable[[BUNDLE_ID, str], None] | None = None,
     ) -> None:
         # 存储所有服务器配置，以 bundle_id 为唯一身份键（协议 #15/#18：身份=bundle_id，name 降纯 display 不做键）
         # #192 / §5.13：``_servers_config`` 为「当前配置」（挂载时=raw 声明、materialize 后=rendered 进程配置，
@@ -394,6 +424,15 @@ class MCPServerManager:
         self._auto_connect: bool = auto_connect
         # 自定义消息处理器，透传到各具体Client
         self._message_handler: MessageHandlerFnT | None = message_handler
+        # #317：client 生命周期回调（started / stopped / unavailable）。**同步、无 await、无锁**——
+        # Computer 只在其内部标脏/调度，绝不打断状态机；异常由 _notify_client_lifecycle 吞掉。
+        # Sync lifecycle hook; the callback must not await or take locks (it runs on state transitions).
+        self._client_lifecycle_callback: Callable[[BUNDLE_ID, str], None] | None = (
+            client_lifecycle_callback
+        )
+        # #317：per-bundle stop epoch（与 _oauth_clear_epochs 对称）。stop → +1；start 事务与 detached
+        # OAuth 在入口捕获、_commit_active_client 比对失配即拒绝——杜绝「stop 后 late commit 复活来源」。
+        self._stop_epochs: dict[BUNDLE_ID, int] = {}
         # 内部锁防止并发修改（#208：语义收窄为**状态临界区**——不得跨越慢 I/O，见类 docstring 的锁层次）
         self._lock = asyncio.Lock()
         # #222：工具刷新互斥（rust ``tool_route_refresh_lock`` 的 python 面）——串行化**整轮**刷新
@@ -603,6 +642,10 @@ class MCPServerManager:
                         self._retire_oauth_bundle(bundle_id)
                     if self._auto_connect and start:
                         action = "start"
+                    else:
+                        # #317：配置存在但 client 未激活且不会 start → 该 source 不可用，发 stopped
+                        # （幂等；覆盖无活跃 client 但 registry 仍有旧技能）。
+                        self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             else:
                 self._servers_config[bundle_id] = config
                 self._servers_config_raw[bundle_id] = config
@@ -673,6 +716,9 @@ class MCPServerManager:
                     self._retire_oauth_bundle(bundle_id)
                     del self._servers_config[bundle_id]
                     self._servers_config_raw.pop(bundle_id, None)
+                # #317：remove 无条件发 stopped（覆盖「无活跃 client 但 registry 仍有该 source 技能」的
+                # 幂等形态）；已被 _astop_client_locked 发过时事件处理器幂等。
+                self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
                 # 结构变更刷新（reuse_cached=True）：被移除者已随 client 退役离开快照，其余 bundle 的上游未变。
                 await self._arefresh_tool_mapping(reuse_cached=True)
 
@@ -697,6 +743,9 @@ class MCPServerManager:
             async with self._lock:
                 self._servers_config[bundle_id] = config
                 self._servers_config_raw[bundle_id] = config
+            # #317：disabled 分支同样无条件发 stopped（幂等），覆盖「无活跃 client 但 registry 仍有该
+            # source 技能」的残留形态。
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             return
 
         rendered = await self._amaterialize(bundle_id, config)
@@ -706,8 +755,12 @@ class MCPServerManager:
             self._servers_config[bundle_id] = rendered
             self._servers_config_raw[bundle_id] = config  # 新 raw 声明（下一次实际启动的重解析源）
         # OAuthRequired 吞掉（restart 属配置变更触发的自动动作，与 auto 路径同语义）
+        # #317：stop 已 bump stop epoch → 这里捕获**新** epoch，restart 自己的提交才不会被误拒。
+        stop_epoch = self._stop_epochs.get(bundle_id, 0)
         try:
-            await self._aspawn_client(bundle_id, rendered, self._oauth_clear_epochs.get(bundle_id, 0))
+            await self._aspawn_client(
+                bundle_id, rendered, self._oauth_clear_epochs.get(bundle_id, 0), stop_epoch
+            )
         except OAuthError as exc:
             if not _is_oauth_required_error(exc):
                 raise
@@ -906,6 +959,7 @@ class MCPServerManager:
         ⚠️ 不可重入：持锁调用方不得再经 :meth:`_astart_client`（会二次取同一 ``asyncio.Lock`` ⇒ 自死锁）。
         """
         # ── phase A：状态临界区（纯内存读判，无 I/O await）─────────────
+        stale_client: MCPClientProtocol | None = None
         for _attempt in range(_MAX_MATERIALIZE_RETRIES):
             async with self._lock:
                 config = self._servers_config.get(bundle_id)
@@ -922,16 +976,36 @@ class MCPServerManager:
                 self._activation_intents.add(bundle_id)
                 # #185：捕获 clear epoch——后续各 commit 点比对，clear 在连接 RPC 在途时发生则提交被拒。
                 clear_epoch = self._oauth_clear_epochs.get(bundle_id, 0)
+                # #317：stop epoch 与 clear epoch 同点捕获（stop 在启动 RPC 在途时发生则提交被拒）。
+                stop_epoch = self._stop_epochs.get(bundle_id, 0)
 
-                if bundle_id in self._active_clients:
-                    self._connection_states[bundle_id] = MCPServerConnectionState.CONNECTED
-                    return  # 已经启动（幂等：**早于** materialize ⇒ 不重解析 Input，协议 §5.13）
+                existing = self._active_clients.get(bundle_id)
+                if existing is not None:
+                    if _client_session_usable(existing):
+                        self._connection_states[bundle_id] = MCPServerConnectionState.CONNECTED
+                        return  # 已经启动（幂等：**早于** materialize ⇒ 不重解析 Input，协议 §5.13）
+                    # #317：在册但已不可用（keepalive 死亡收敛 error / 半断开）——旧实现直接早退并谎报
+                    # CONNECTED，宿主 start 永远无法重连（技能孤儿也无法恢复）。先出册 + bump，锁外回收，
+                    # 再走正常 materialize/spawn。出册后残留路由由随后的 _aspawn_client 刷新收敛。
+                    self._active_clients.pop(bundle_id, None)
+                    _bump_active_client_generation(self._active_client_generations, bundle_id)
+                    # 出册即撤销「已连接」状态：materialize 失败时状态面不得仍显示 CONNECTED。
+                    self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
+                    # #317：兜底发一次幂等 UNAVAILABLE（标孤儿）——传输 EOF 可能尚未跑完状态机迁移，
+                    # 不能依赖 stale client 的 adisconnect 一定触发回调。
+                    self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.UNAVAILABLE)
+                    stale_client = existing
 
                 # §5.13（#192，对齐 rust start_client_by_id_materialized）：从 stopped 实际启动 → 从 **raw 声明店**
                 # materialize（rendered 品绝不作为解析结果来源；结构化错误上抛、不落 CONNECTING、不改任何状态），
                 # 再以 rendered config spawn。standalone（无 raw 条目）回退当前配置（调用方传入即已渲染）。
                 raw_in_store = self._servers_config_raw.get(bundle_id)
                 raw = raw_in_store if raw_in_store is not None else config
+            if stale_client is not None:
+                # 锁外 best-effort 回收（状态机可能已 disconnected/error；失败只影响资源回收，不阻断启动）。
+                with contextlib.suppress(Exception):
+                    await stale_client.adisconnect()
+                stale_client = None
             # ── phase B：锁外慢路径（用户提示 / 进程握手）——两侧锁仍持有 ──
             rendered = await self._amaterialize(bundle_id, raw)
             async with self._lock:
@@ -947,9 +1021,15 @@ class MCPServerManager:
                 f"放弃本次启动（排在 bundle 锁后的更新启动将接手最新声明）",
             )
             return
-        await self._aspawn_client(bundle_id, rendered, clear_epoch)
+        await self._aspawn_client(bundle_id, rendered, clear_epoch, stop_epoch)
 
-    async def _aspawn_client(self, bundle_id: BUNDLE_ID, config: MCPServerConfig, clear_epoch: int) -> None:
+    async def _aspawn_client(
+        self,
+        bundle_id: BUNDLE_ID,
+        config: MCPServerConfig,
+        clear_epoch: int,
+        stop_epoch: int | None = None,
+    ) -> None:
         """以**已 materialize 的 rendered config** spawn（``_astart_client`` / ``_arestart_server`` 共用，不二次解析）。
 
         中文: 自「置 CONNECTING」起的既有 spawn 流程（OAuth bounded transaction 等）整体原样保留。
@@ -968,7 +1048,11 @@ class MCPServerManager:
             # connect_challenge_event()（不存在该面）直接 AttributeError。
             if coordinator is not None:
                 self._retire_oauth_bundle(bundle_id)
-            client = client_factory(config, message_handler=self._message_handler)
+            client = client_factory(
+                config,
+                message_handler=self._message_handler,
+                state_change_callback=partial(self._on_client_state, bundle_id),
+            )
             client.log_label = bundle_id  # #289 终审 🟡7：非 secret 身份，供连接失败日志区分 server
             try:
                 await client.aconnect()
@@ -976,7 +1060,9 @@ class MCPServerManager:
                 # 连接失败：保留 activation intent，仅更新 connection 状态（#184 语义）
                 self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
                 raise
-            await self._commit_active_client(bundle_id, client, clear_epoch, config=config)
+            await self._commit_active_client(
+                bundle_id, client, clear_epoch, config=config, stop_epoch=stop_epoch
+            )
             return
 
         if coordinator is not None and _has_static_authorization_header(config):
@@ -990,7 +1076,12 @@ class MCPServerManager:
         if coordinator is None:
             # ── anonymous-first（每 client 生命周期至多一次） ──
             client = cast(
-                HttpMCPClient, client_factory(config, message_handler=self._message_handler)
+                HttpMCPClient,
+                client_factory(
+                    config,
+                    message_handler=self._message_handler,
+                    state_change_callback=partial(self._on_client_state, bundle_id),
+                ),
             )
             client.log_label = bundle_id  # #289 终审 🟡7
             try:
@@ -1002,7 +1093,9 @@ class MCPServerManager:
                 self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
                 raise
             if signal is None:
-                await self._commit_active_client(bundle_id, client, clear_epoch, config=config)  # 匿名连通
+                await self._commit_active_client(
+                    bundle_id, client, clear_epoch, config=config, stop_epoch=stop_epoch
+                )  # 匿名连通
                 return
             # #181 static-only（Rust #180）：配置了静态 Authorization header 的 server
             # 永远走静态认证——401 即静态凭据被拒（4006 分类面），**绝不回退 OAuth**。
@@ -1049,7 +1142,10 @@ class MCPServerManager:
                 client = cast(
                     HttpMCPClient,
                     client_factory(
-                        config, message_handler=self._message_handler, oauth_coordinator=coordinator
+                        config,
+                        message_handler=self._message_handler,
+                        oauth_coordinator=coordinator,
+                        state_change_callback=partial(self._on_client_state, bundle_id),
                     ),
                 )
                 client.log_label = bundle_id  # #289 终审 🟡7
@@ -1061,7 +1157,9 @@ class MCPServerManager:
                     self._connection_states[bundle_id] = MCPServerConnectionState.ERROR
                     raise
                 if signal is None:
-                    await self._commit_active_client(bundle_id, client, clear_epoch, config=config)
+                    await self._commit_active_client(
+                        bundle_id, client, clear_epoch, config=config, stop_epoch=stop_epoch
+                    )
                     return
                 if signal.status_code == 401:
                     # 恢复的凭据已被服务端拒绝 → 清槽（generation bump + store 清空 +
@@ -1095,6 +1193,7 @@ class MCPServerManager:
         clear_epoch: int | None = None,
         *,
         config: MCPServerConfig,
+        stop_epoch: int | None = None,
     ) -> None:
         """登记活跃 client —— **本方法自取 ``_lock``**（#208）+ 刷新 ExposedToolMapping。
 
@@ -1121,6 +1220,11 @@ class MCPServerManager:
         替换 ⇒ 退役旧者、装新者（OAuth 提交恰落在 restart 的 stop 与写配置之间）；③两者都用当前声明 ⇒ 先到者胜。
         """
         async with self._lock:
+            # #317：stop epoch 校验——stop 在 start/detached-OAuth 在途时发生 ⇒ 不得复活已撤销来源。
+            # 与 clear epoch 不同，这里**静默拒绝**（stop 是用户意图，不是授权错误）。
+            if stop_epoch is not None and self._stop_epochs.get(bundle_id, 0) != stop_epoch:
+                await self._reject_commit(bundle_id, client, "stopped")
+                return
             if clear_epoch is not None and self._oauth_clear_epochs.get(bundle_id, 0) != clear_epoch:
                 # 凭据已被并发 clear 撤销：不得登记 client。已建立的 transport 做 best-effort 退役
                 # （隔离审查 🔴1：拒绝后 client 无处置即丢弃 → 连接泄漏 + keep-alive 任务悬挂）；
@@ -1183,6 +1287,9 @@ class MCPServerManager:
             self._committed_client_configs[client] = config
             _bump_active_client_generation(self._active_client_generations, bundle_id)
             self._connection_states[bundle_id] = MCPServerConnectionState.CONNECTED
+            # #317：在**登记同步段内**发 started——若放到 tool mapping 刷新之后，其抛错/取消会让
+            # 「client 已登记但技能永不发现」。回调为同步且无锁，安全（异常由 _notify 吞掉）。
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STARTED)
         # ExposedToolMapping 刷新不再抛跨 server 重名（bundle_id 前缀天然唯一），无需回滚。
         # #222：刷新移出状态锁（自取锁 + 锁外 RPC），且用**结构变更**语义——本 bundle 刚 bump 世代 ⇒
         # 缓存天然未命中（**必真读自身** ⇒「astart_client 返回后工具立即可见」契约不变），
@@ -1394,7 +1501,9 @@ class MCPServerManager:
         # 经 done callback 同步重派发（_rekick）后，本任务的首轮调度可能晚于 clear 快速段的
         # epoch bump；dispatch 时捕获才能让任务携带「意图创立时」的 epoch，供状态写点比对。
         clear_epoch = self._oauth_clear_epochs.get(bundle_id, 0)
-        task = asyncio.create_task(self._aoauth_connect(bundle_id, coordinator, clear_epoch))
+        # #317：stop epoch 同在 **dispatch 时**捕获——stop 后 late commit 必须被拒（不得复活来源）。
+        stop_epoch = self._stop_epochs.get(bundle_id, 0)
+        task = asyncio.create_task(self._aoauth_connect(bundle_id, coordinator, clear_epoch, stop_epoch))
         self._oauth_connect_tasks[bundle_id] = task
 
         def _cleanup(t: asyncio.Task[None]) -> None:
@@ -1404,7 +1513,11 @@ class MCPServerManager:
         task.add_done_callback(_cleanup)
 
     async def _aoauth_connect(
-        self, bundle_id: BUNDLE_ID, coordinator: OAuthCoordinator, clear_epoch: int
+        self,
+        bundle_id: BUNDLE_ID,
+        coordinator: OAuthCoordinator,
+        clear_epoch: int,
+        stop_epoch: int | None = None,
     ) -> None:
         """交互式 OAuth connect（detached）：401 → mcp inline auth flow → 发布 URL → 等回调 → 交换 → 重试。
 
@@ -1424,7 +1537,12 @@ class MCPServerManager:
             return
         client = cast(
             HttpMCPClient,
-            client_factory(config, message_handler=self._message_handler, oauth_coordinator=coordinator),
+            client_factory(
+                config,
+                message_handler=self._message_handler,
+                oauth_coordinator=coordinator,
+                state_change_callback=partial(self._on_client_state, bundle_id),
+            ),
         )
         client.log_label = bundle_id  # #289 终审 🟡7
         connect_task = asyncio.create_task(client.aconnect())
@@ -1480,7 +1598,9 @@ class MCPServerManager:
                 return
             try:
                 # #208：_commit_active_client **自取**状态锁（外层不得再包——asyncio.Lock 不可重入）
-                await self._commit_active_client(bundle_id, client, clear_epoch, config=config)
+                await self._commit_active_client(
+                    bundle_id, client, clear_epoch, config=config, stop_epoch=stop_epoch
+                )
                 committed = True
             except ConnectionError as commit_exc:
                 # #252：半断开 client 被提交守卫拒绝。收敛走同一 helper（含「本 bundle 有可用活跃
@@ -1663,12 +1783,16 @@ class MCPServerManager:
             # 清除 control-plane activation intent
             self._activation_intents.discard(bundle_id)
             self._connection_states.pop(bundle_id, None)
+            # #317：stop epoch +1——start/detached-OAuth 在途事务的提交据此被拒（不复活已撤销来源）。
+            self._stop_epochs[bundle_id] = self._stop_epochs.get(bundle_id, 0) + 1
 
             client = self._active_clients.pop(bundle_id, None)
             if client:
                 # #185：每次 active-client 移除都必须 bump 世代（ABA 检测，见 _bump_active_client_generation）
                 _bump_active_client_generation(self._active_client_generations, bundle_id)
         if client:
+            # #317：在 adisconnect **之前**发 stopped——即使状态机断开抛错，孤儿标记也不丢。
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.STOPPED)
             # disconnect 在状态锁外（慢 I/O），随后刷新映射（#222：刷新自取锁，不再需要外包状态锁）
             await client.adisconnect()
             # 结构变更刷新（reuse_cached=True）：被停止者已离场（其缓存条目随提交重绑定剪除），
@@ -2608,31 +2732,127 @@ class MCPServerManager:
         Returns:
             list[tuple[BUNDLE_ID, Resource]]: [(bundle_id, skill_resource), ...]
         """
-        results: list[tuple[BUNDLE_ID, Resource]] = []
+        listing = await self.enumerate_skill_resources(bundle_id)
+        return listing.pairs
+
+    async def enumerate_skill_resources(
+        self, bundle_id: BUNDLE_ID | None = None
+    ) -> SkillResourceEnumeration:
+        """枚举 ``skill://`` 资源并给出**按来源的枚举结论**（#317）。
+
+        与 :meth:`list_skill_resources` 的差异：后者只返回 pairs（旧签名/旧语义逐字保留）；本方法额外
+        返回每个来源的 :class:`SkillEnumerationStatus` 与枚举时的 ``(client, generation)`` token，供
+        Computer 做 per-source 对账（成功列表缺席→移除；失败→保留）与代际守卫。
+
+        不阻塞 / Non-blocking wrt state lock: 只做 ``_active_clients`` 快照，RPC 在锁外；单个来源的
+        完整翻页受 :data:`_SKILL_LIST_SOURCE_TIMEOUT` 上界约束，超时/翻页上限**丢弃该来源的 partial
+        pairs** 并归 ``ENUMERATION_ERROR``（保留既有活跃集合）。
+
+        Args:
+            bundle_id: 若提供仅枚举该 server；否则全部活跃 server。
+
+        Returns:
+            SkillResourceEnumeration: pairs + sources（含 0 资源 / 不可用 / 失败）+ tokens + detailed=True。
+        """
+        pairs: list[tuple[BUNDLE_ID, Resource]] = []
+        sources: dict[BUNDLE_ID, SkillSourceEnumeration] = {}
+        tokens: dict[BUNDLE_ID, tuple[Any, int]] = {}
+        # 快照（含 generation，供代际守卫）；dict 读取在事件循环内原子，不取状态锁。
         active_snapshot = list(self._active_clients.items())
+        generations = dict(self._active_client_generations)
         for bid, client in active_snapshot:
             if bundle_id is not None and bid != bundle_id:
                 continue
-            try:
-                cursor: str | None = None
-                pages = 0
-                while True:
-                    page, cursor = await client.list_resources_page(cursor)
-                    results.extend((bid, res) for res in page if str(res.uri).startswith("skill://"))
-                    pages += 1
-                    if not cursor:
-                        break
-                    if pages >= _MAX_SKILL_LIST_PAGES:
-                        logger.error(
-                            f"list_skill_resources: bundle_id={bid!r} exceeded {_MAX_SKILL_LIST_PAGES} pages "
-                            f"(non-terminating cursor?); aborting enumeration for this server",
-                        )
-                        break
-            except Exception as e:
-                # 未声明 resources 能力 / 连接异常 / 翻页失败 → 跳过该 server，不阻断其余
-                logger.error(f"Error listing skill resources for bundle_id={bid!r}: {e}", exc_info=True)
+            # 快照 token 对**所有**在册 client 记录（含不可用者）——Computer 用它判断「同一 client 死了」
+            # （discovered token 匹配）并兜底标孤儿；guard 仍以可用性为准（不可用 → token 不匹配）。
+            tokens[bid] = (client, generations.get(bid, 0))
+            if not _client_session_usable(client):
+                sources[bid] = SkillSourceEnumeration(
+                    SkillEnumerationStatus.CLIENT_UNAVAILABLE,
+                    "client session is not usable",
+                )
                 continue
-        return results
+            source_pairs: list[tuple[BUNDLE_ID, Resource]] = []
+            try:
+                page_resources = await asyncio.wait_for(
+                    _enumerate_skill_pages(client), timeout=_SKILL_LIST_SOURCE_TIMEOUT
+                )
+                source_pairs = [(bid, res) for res in page_resources]
+            except MCPCapabilityNotSupportedError as e:
+                # 仅「会话可用 ∧ initialize 结果自洽」才算权威空集；否则按不可用处理（避免误孤儿）。
+                if _client_session_usable(client) and getattr(client, "initialize_result", None) is not None:
+                    sources[bid] = SkillSourceEnumeration(
+                        SkillEnumerationStatus.UNSUPPORTED_CAPABILITY, str(e)
+                    )
+                else:
+                    sources[bid] = SkillSourceEnumeration(
+                        SkillEnumerationStatus.CLIENT_UNAVAILABLE, str(e)
+                    )
+                continue
+            except Exception as e:
+                # 枚举异常 / 超时 / 翻页上限 → 丢弃 partial pairs，保留既有活跃集合。
+                logger.error(f"Error listing skill resources for bundle_id={bid!r}: {e}", exc_info=True)
+                if not _client_session_usable(client):
+                    sources[bid] = SkillSourceEnumeration(
+                        SkillEnumerationStatus.CLIENT_UNAVAILABLE, str(e)
+                    )
+                else:
+                    sources[bid] = SkillSourceEnumeration(
+                        SkillEnumerationStatus.ENUMERATION_ERROR, str(e)
+                    )
+                continue
+            sources[bid] = SkillSourceEnumeration(SkillEnumerationStatus.OK)
+            pairs.extend(source_pairs)
+        if bundle_id is not None and bundle_id not in sources:
+            # scoped 枚举目标已不在活跃集（stop/remove 竞态）→ 保留既有集合。
+            sources[bundle_id] = SkillSourceEnumeration(
+                SkillEnumerationStatus.CLIENT_UNAVAILABLE, "client not active"
+            )
+        return SkillResourceEnumeration(pairs=pairs, sources=sources, tokens=tokens, detailed=True)
+
+    def active_skill_source_tokens(self) -> dict[BUNDLE_ID, tuple[Any, int]]:
+        """可用 active client 的 ``(client, generation)`` 快照（事件循环线程内的只读快照，不取锁）。"""
+        generations = dict(self._active_client_generations)
+        return {
+            bid: (client, generations.get(bid, 0))
+            for bid, client in self._active_clients.items()
+            if _client_session_usable(client)
+        }
+
+    def has_usable_client(self, bundle_id: BUNDLE_ID) -> bool:
+        """该来源当前是否有**真实可用**的 active client（只读快照，不取锁；回调安全）。"""
+        return _client_session_usable(self._active_clients.get(bundle_id))
+
+    def skill_source_token(self, bundle_id: BUNDLE_ID) -> tuple[Any, int] | None:
+        """该来源当前可用 client 的 ``(client, generation)`` token；不可用/未活跃 → None（只读快照）。"""
+        client = self._active_clients.get(bundle_id)
+        if not _client_session_usable(client):
+            return None
+        return (client, self._active_client_generations.get(bundle_id, 0))
+
+    def set_client_lifecycle_callback(
+        self, callback: Callable[[BUNDLE_ID, str], None] | None
+    ) -> None:
+        """安装/替换 client 生命周期回调（#317；宿主注入 manager 后亦可补装）。"""
+        self._client_lifecycle_callback = callback
+
+    def _notify_client_lifecycle(self, bundle_id: BUNDLE_ID, event: str) -> None:
+        """同步通知外部生命周期事件；异常只 WARN，**绝不打断状态机**。"""
+        callback = self._client_lifecycle_callback
+        if callback is None:
+            return
+        try:
+            callback(bundle_id, event)
+        except Exception:  # pragma: no cover — 外部回调防御
+            logger.warning(
+                f"client lifecycle callback failed for bundle_id={bundle_id!r} event={event!r}",
+                exc_info=True,
+            )
+
+    def _on_client_state(self, bundle_id: BUNDLE_ID, source: str, dest: str) -> None:
+        """per-client 状态回调（同步）：不可用方向（error/disconnected）→ ``unavailable``。"""
+        if dest in ("error", "disconnected"):
+            self._notify_client_lifecycle(bundle_id, ClientLifecycleEvent.UNAVAILABLE)
 
     async def read_resource(self, bundle_id: BUNDLE_ID, uri: str) -> ReadResourceResult:
         """
