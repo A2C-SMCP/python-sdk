@@ -346,7 +346,9 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
     2. ``@`` 用**原始 token** 的 rest（含 ``?``/``#``）找——散文漏斗会先丢 query/fragment，
        只用 shown 会漏 ``https://alice%3Ahunter2?x=@evil.com``。
     """
-    if "://" not in shown:
+    # #329 复审：URL 分支必须锚定开头——token 中间的 `://`（`plugins/…/x=https://…`）不是 scheme，
+    # 整体按单个不可信值判，前缀凭据不得被 scheme 分支吞掉。
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", shown) is None:
         return _decode_chain_any(shown, _has_credential_shape)
     _, remainder = shown.split("://", 1)
     cut = len(remainder)
@@ -367,6 +369,10 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
             pass
         else:
             return False
+    # #329 B1：username-only 编码 authority（字面 userinfo 已被散文漏斗剥离）→ 与名字轴一致 fail-closed
+    # （username 位可能是 PAT；`https://glpat-xxx%40host/repo` 在 name 轴已整体占位）。
+    if _decode_chain_any(portless, lambda form: "@" in form):
+        return True
     if ":" not in portless and not _decode_chain_any(portless, lambda form: ":" in form):
         return False
     raw_rest = ""
@@ -458,7 +464,11 @@ def sanitize_source_path(path: str) -> str:
     body = path[len(prefix):]
     if _decode_chain_has_userinfo(body, strip_windows_prefixes=True):
         return REDACTED_GIT_SOURCE
-    return prefix + sanitize_path_for_diagnostics(scrub_diagnostic_chars(body))
+    safe = sanitize_path_for_diagnostics(scrub_diagnostic_chars(body))
+    # #329：共享原语整值 fail-closed 时不得再拼回 device 前缀（否则 `\\?\<redacted-git-source>` 失真）。
+    if safe == REDACTED_GIT_SOURCE:
+        return REDACTED_GIT_SOURCE
+    return prefix + safe
 
 
 def sanitized_marketplace_error(error: SettingsValidationError) -> MarketplaceDeclarationError | None:

@@ -1100,6 +1100,30 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   其它字段的 reason（`readRoots[i]`）与名字轴 **percent-encoded**（`alice%3Apw%40mp`）/ **NFKC 全角**
   （`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态已在该单统一 fail-closed（decode-chain）；`<file>` 仍由本单收口。
 
+### Fixed（#329 #313 边界硬化：共享原语早退 / username-only / drive 歧义）
+
+- **共享原语编码形态 fail-closed（#329 A1）**：
+  - 无字面 `@`/`?`/`#` 时对 `escape` 后整值跑 `decode_chain_any(_has_path_credential_shape)`
+    （percent → NFKC、userinfo / scp-like、轮数耗尽 fail-closed）。**URL 分支锚定 `^scheme://`**：
+    authority 不剥盘符（`x:pw@host` 单字母用户名不豁免）、剥 `:\d+$` 端口后补跨段复核（authority
+    非端口冒号 + rest 含 `@`，覆盖 `https://alice%3Ahunter2/x%40example.com`）；rest 按可信盘符规则处理
+    （`file:///C:/repos/file%40x` 可读）。非 URL 仅 device / drive-absolute / drive-relative-带分隔符
+    才剥盘符；token **中间**的 `://` 不按 scheme 分支（`plugins/alice.../x=https://...` 前缀凭据仍判）。
+    命中整值 `<redacted-git-source>`。
+  - 带字面 marker 的段级判据升级为 decode-chain（`_has_segment_credential_shape`，**不剥盘符**）：
+    全角冒号（`ａｌｉｃｅ：ｐｗ@host`）、段内空白（`alice:my pw@host`）、字面 scp-like 段
+    （`glpat-xxx@host:path`）、单字母用户名（`x:pw@host`）均段级掩码；控制字符转义引入 `\` 段边界时
+    先整值复核（命中整值占位）。
+  - `REDACTED_SOURCE_SEGMENT` 常量用于段掩码；整值统一 `REDACTED_GIT_SOURCE`
+    （`sanitize_source_path` 不再给整值占位拼 device 前缀；名字轴归一同步）。
+  - staging / validator / manifest / migration / validate 等**全部调用方**一次覆盖；`repo%40v1` /
+    `a%3Ab` / `100%25done` / 普通 `@` path / 干净 drive/URI / 端口 path-`@` / IPv6 等负对照保持可读。
+- **reason 轴 username-only 编码 authority（#329 B1）**：URL authority 解码后含 `@`（字面 userinfo 已被
+  散文漏斗剥离）→ 整 token 占位；`https://glpat-xxx%40host/repo` 在名字轴与 reason 轴**同值均占位**。
+- **drive 歧义（#329 C1）**：保留现状 + 精确正负对照——干净 drive/device 路径可读；同段 ADS /
+  scp-like fail-closed；`x:repos/pw@host` 按路径展示（RFC 3986 userinfo 不允许 `/`，结构上吞不掉合法
+  userinfo）。
+
 ### Fixed（#313 settings 展示面 reason 轴 + 名字漏斗编码形态）
 
 - **名字漏斗 decode-chain fail-closed（#313）**：判据下沉到主漏斗 `redact_ledger_key`——**先**走既有
@@ -1121,13 +1145,11 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   普通 `@`（`file:///home/alice@corp/repo.git`）与 Windows drive/device 路径值
   （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）保持可读，路径内凭据 / scp-like 与同段 ADS
   歧义形态 fail-closed。
-- **边界（跟踪单 [`#329`](https://github.com/A2C-SMCP/python-sdk/issues/329)）**：
-  1. 共享原语 `sanitize_path_for_diagnostics` 的字面 marker 早退未改（其他调用方的三类边界保留）；
-  2. reason 轴 authority 内**仅**编码 `@`（username-only、无 `:`）的形态不判 userinfo（名字轴对 URL
-     形态整体 fail-closed）；
-  3. reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径
-     逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。
-  python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），展示差异随镜像单对齐。
+- **边界**：reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host`
+  会按路径逐字展示（RFC 3986 userinfo 不允许分隔符；[#329](https://github.com/A2C-SMCP/python-sdk/issues/329)
+  C1 精确测试/文档）。名字轴对 URL 形态（含 username-only 编码 authority）整体 fail-closed 属有意的
+  over-redaction（与 reason 轴 B1 统一）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无
+  decode-chain），展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 

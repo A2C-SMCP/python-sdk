@@ -33,6 +33,7 @@ from a2c_smcp.computer.settings.schema import is_valid_marketplace_name
 from a2c_smcp.computer.skills.manifest import read_marketplace_manifest
 from a2c_smcp.utils.git_url import (
     REDACTED_GIT_SOURCE,
+    REDACTED_SOURCE_SEGMENT,
     credential_like_text,
     decode_chain_any,
     diagnostic_url_for_display,
@@ -225,6 +226,9 @@ def redact_ledger_key(key: object) -> str:
     if not isinstance(key, str):
         return REDACTED_GIT_SOURCE
     shown = diagnostic_url_for_display(key) if "://" in key else sanitize_segment_for_diagnostics(key)
+    # #329 A1：段漏斗对**单个不可信名字**整值掩码时与名字轴语义相同，统一字面。
+    if shown == REDACTED_SOURCE_SEGMENT:
+        return REDACTED_GIT_SOURCE
     if decode_chain_any(shown, has_credential_shape):
         return REDACTED_GIT_SOURCE
     return shown
