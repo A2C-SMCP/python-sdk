@@ -35,6 +35,7 @@ git URL 展示脱敏单一权威（python-sdk#261）/ Git URL display redaction,
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -427,22 +428,67 @@ _UNSAFE_CHAR_CATEGORIES = frozenset({"Cc", "Cs"})
 
 # scheme 段尾（`x=https:` / `ssh:`）：要求 scheme 名 ≥2 字符，避免把 Windows 盘符 `C:` 当 scheme。
 _SCHEME_TAIL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:$")
+# URL 形态**必须锚定开头**：`plugins/alice.../x=https://...` 里的 `://` 不是 scheme，前缀凭据仍要判。
+_URL_FORM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 def _has_segment_credential_shape(form: str) -> bool:
-    """单个路径段（某一解码形态）是否呈 userinfo / scp-like 凭据（#329）。路径语境剥 Windows 盘符。"""
-    return has_userinfo_shape(form, strip_windows_prefixes=True) or has_scp_like_source(form)
+    """
+    单个路径段 / URL authority（某一解码形态）是否呈凭据（#329）/ Credential shape in segment or authority.
+
+    **不剥盘符**：段/authority 里的 ``x:`` 是单字母用户名（``x:pw@host``），不是 drive 前缀；
+    盘符剥离只发生在 :func:`_strip_path_drive` 判定的可信路径整值上。
+    """
+    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)
+
+
+def _strip_path_drive(text: str) -> str:
+    """
+    可信盘符剥离（#329）/ Strip a trusted drive prefix from a path value.
+
+    仅当形态是 device 前缀、drive-absolute（``C:\\`` / ``C:/``，URL rest 允许前导 ``/``），或
+    drive-relative 且首个 ``@`` 前已有分隔符（``C:repos/alice@corp/x``）时才剥；``x:pw@host`` /
+    ``C:pw@host`` 这类单字母用户名 / 无分隔符形态**不剥**（否则 userinfo 判据被绕过）。
+    """
+    body = text[1:] if text.startswith("/") else text
+    device = _WINDOWS_DEVICE_PREFIX_RE.match(body)
+    if device:
+        body = body[device.end():]
+    absolute = re.match(r"^[A-Za-z]:[\\/]", body)
+    if absolute:
+        return body[absolute.end():]
+    drive = re.match(r"^[A-Za-z]:", body)
+    if drive:
+        at = body.find("@")
+        head = body if at < 0 else body[:at]
+        if any(sep in head for sep in ("/", "\\")):
+            return body[drive.end():]
+    return body
+
+
+def _authority_has_nonport_colon(portless: str) -> bool:
+    """URL authority（已剥端口）是否含**非端口**冒号（IPv6 结构冒号除外，镜像 reason 轴跨段逻辑）。"""
+    if portless.startswith("[") and portless.endswith("]"):
+        try:
+            ipaddress.IPv6Address(portless[1:-1])
+        except ValueError:
+            pass
+        else:
+            return False
+    return ":" in portless or decode_chain_any(portless, lambda form: ":" in form)
 
 
 def _has_path_credential_shape(form: str) -> bool:
     """
     整条路径（某一解码形态）是否呈凭据（#329 A1）/ Credential-shaped path form.
 
-    URL 先按 ``://`` 拆 **authority** 与 path/rest 再判——scheme 冒号不是 userinfo 分隔符
-    （``skill://srv/skills/team%40corp/SKILL.md``、``file:///home/alice@corp/...`` 不得误遮）；
-    非 URL 逐段判（盘符冒号由 ``strip_windows_prefixes=True`` 剥除，``C:\\repos\\file%40x`` 保持可读）。
+    - **锚定 URL**（``^scheme://``）才按 authority/rest 拆分：authority 不剥盘符、剥 ``:\\d+$`` 端口后
+      做跨段复核（authority 非端口冒号 + rest 含 ``@``，覆盖 ``https://alice%3Ahunter2/x%40example.com``）；
+      rest 先尝试可信盘符剥离（``file:///C:/repos/file%40x`` 不得误遮）。
+    - 非 URL（含**中间**出现 ``://`` 的路径）按可信盘符剥离后的整值判：``plugins/alice.../x=https://...``
+      的前缀凭据不会被 scheme 分支吞掉。
     """
-    if "://" in form:
+    if _URL_FORM_RE.match(form):
         _, remainder = form.split("://", 1)
         cut = len(remainder)
         for marker in ("/", "?", "#"):
@@ -450,8 +496,16 @@ def _has_path_credential_shape(form: str) -> bool:
             if 0 <= pos < cut:
                 cut = pos
         authority, rest = remainder[:cut], remainder[cut:]
-        return _has_segment_credential_shape(authority) or _has_segment_credential_shape(rest)
-    return _has_segment_credential_shape(form)
+        if _has_segment_credential_shape(authority):
+            return True
+        rest_body = _strip_path_drive(rest)
+        if _has_segment_credential_shape(rest_body):
+            return True
+        portless = re.sub(r":\d+$", "", authority)
+        if _authority_has_nonport_colon(portless):
+            return decode_chain_any(rest, lambda f: "@" in f)
+        return False
+    return _has_segment_credential_shape(_strip_path_drive(form))
 
 
 def escape_unsafe_chars(text: str, *, json_safe: bool = False) -> str:

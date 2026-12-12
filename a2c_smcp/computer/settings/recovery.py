@@ -346,7 +346,9 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
     2. ``@`` 用**原始 token** 的 rest（含 ``?``/``#``）找——散文漏斗会先丢 query/fragment，
        只用 shown 会漏 ``https://alice%3Ahunter2?x=@evil.com``。
     """
-    if "://" not in shown:
+    # #329 复审：URL 分支必须锚定开头——token 中间的 `://`（`plugins/…/x=https://…`）不是 scheme，
+    # 整体按单个不可信值判，前缀凭据不得被 scheme 分支吞掉。
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", shown) is None:
         return _decode_chain_any(shown, _has_credential_shape)
     _, remainder = shown.split("://", 1)
     cut = len(remainder)

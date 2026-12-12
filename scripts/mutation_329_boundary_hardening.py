@@ -74,8 +74,8 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 GIT_URL,
-                "    return has_userinfo_shape(form, strip_windows_prefixes=True) or has_scp_like_source(form)",
-                "    return has_userinfo_shape(form, strip_windows_prefixes=True)",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=False)",
             ),
         ),
         (
@@ -111,7 +111,6 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             T_REC + "::test_name_and_reason_both_redact_username_only_encoded_authority",
             T_REC + "::test_sanitize_settings_reason_fails_closed_per_token",
-            T_SET + "::test_settings_commands_redact_encoded_read_roots_reason",
         ),
     ),
     Mutation(
@@ -156,11 +155,47 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 GIT_URL,
+                "    return _has_segment_credential_shape(_strip_path_drive(form))",
                 "    return _has_segment_credential_shape(form)",
-                "    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)",
             ),
         ),
         (T_GIT + "::test_path_sanitizer_keeps_clean_encoded_drive_and_uri",),
+    ),
+    Mutation(
+        "M9 段/authority 剥盘符回归（单字母用户名漏判）",
+        (
+            (
+                GIT_URL,
+                "    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=True) or has_scp_like_source(form)",
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_masks_single_letter_username",),
+    ),
+    Mutation(
+        "M10 URL 分支未锚定（token 中间 `://` 前缀凭据漏判）",
+        (
+            (
+                GIT_URL,
+                "    if _URL_FORM_RE.match(form):",
+                '    if re.search(r"[A-Za-z][A-Za-z0-9+.-]*://", form):',
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_masks_credentials_before_mid_url",),
+    ),
+    Mutation(
+        "M11 去 URL 跨段复核（authority 编码冒号 + rest @ 漏判）",
+        (
+            (
+                GIT_URL,
+                """        portless = re.sub(r":\\d+$", "", authority)
+        if _authority_has_nonport_colon(portless):
+            return decode_chain_any(rest, lambda f: "@" in f)
+        return False""",
+                "        return False",
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_fails_closed_on_cross_segment_url",),
     ),
 )
 
