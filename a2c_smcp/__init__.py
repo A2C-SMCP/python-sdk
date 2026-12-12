@@ -18,4 +18,7 @@ __version__: str = "0.5.1"
 #
 # 0.5.0 → 0.5.1（协议 v0.5.1，#79/#83/#78）：**无 wire 变更**，仅对齐协议发布版本（PATCH 位）。
 # 0.5.0 → 0.5.1 (protocol v0.5.1, #79/#83/#78): no wire change; aligned to the protocol release (PATCH).
-PROTOCOL_VERSION: str = "0.5.1"
+#
+# 0.5.1 → 0.5.2（协议 v0.5.2，#88）：**无 wire 变更**，对齐协议发布版本（PATCH 位）。
+# 0.5.1 → 0.5.2 (protocol v0.5.2, #88): no wire change; aligned to the protocol release (PATCH).
+PROTOCOL_VERSION: str = "0.5.2"
