@@ -45,7 +45,6 @@ async def test_bursts_coalesce_but_notifications_during_refresh_are_preserved(tm
         return {f"window://phase{calls}"}
 
     monkeypatch.setattr(computer, "_acollect_window_uris", collect)
-    monkeypatch.setattr(computer, "_acollect_skill_refs", AsyncMock(return_value=set()))
     try:
         async with asyncio.timeout(2):
             for _ in range(100):
@@ -69,10 +68,8 @@ async def test_failed_window_query_does_not_block_skills_or_later_notifications(
     computer = _computer(tmp_path)
     client = SMCPComputerClient(computer=computer)
     windows = AsyncMock(side_effect=[RuntimeError("query failed"), {"window://recovered"}])
-    skills = AsyncMock(return_value={"skill://srv/demo"})
     restage = AsyncMock(return_value=[])
     monkeypatch.setattr(computer, "_acollect_window_uris", windows)
-    monkeypatch.setattr(computer, "_acollect_skill_refs", skills)
     monkeypatch.setattr(computer, "_restage_mcp_skills", restage)
     try:
         await _notify(computer)
