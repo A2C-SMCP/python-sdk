@@ -483,6 +483,10 @@ def sanitize_path_for_diagnostics(path: str) -> str:
     """
     escaped = escape_unsafe_chars(path)
     if not any(marker in escaped for marker in ("@", "?", "#")):
+        # #329 A1：字面 marker 缺失不等于安全——percent / NFKC / 多层编码可能在任一解码形态现形
+        # （userinfo / scp-like / 轮数耗尽仍残留 `%`）。整值 fail-closed，与段掩码的 `<redacted-source>` 同形。
+        if decode_chain_any(escaped, has_credential_shape):
+            return "<redacted-source>"
         return escaped
     parts = re.split(r"([/\\])", escaped)
     out: list[str] = []

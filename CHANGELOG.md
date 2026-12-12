@@ -1100,6 +1100,19 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   其它字段的 reason（`readRoots[i]`）与名字轴 **percent-encoded**（`alice%3Apw%40mp`）/ **NFKC 全角**
   （`ａｌｉｃｅ：ｐｗ＠ｍｐ`）形态已在该单统一 fail-closed（decode-chain）；`<file>` 仍由本单收口。
 
+### Fixed（#329 #313 边界硬化：共享原语早退 / username-only / drive 歧义）
+
+- **共享原语早退分支（#329 A1）**：`sanitize_path_for_diagnostics` 在无字面 `@`/`?`/`#` 时，对
+  `escape_unsafe_chars` 后的整值跑 `decode_chain_any(has_credential_shape)`（percent-decode → NFKC、
+  userinfo **或** scp-like、轮数耗尽且残留 `%` fail-closed）；命中返回整值 `<redacted-source>`。
+  staging / validator / manifest / migration / validate 等**全部调用方**一次覆盖；`repo%40v1` /
+  `a%3Ab` / `100%25done` / 普通 `@` path / 干净 Windows 路径等负对照保持可读。
+- **reason 轴 username-only 编码 authority（#329 B1）**：URL authority 解码后含 `@`（字面 userinfo 已被
+  散文漏斗剥离）→ 整 token 占位；`https://glpat-xxx%40host/repo` 在名字轴与 reason 轴**同值均占位**。
+- **drive 歧义（#329 C1）**：保留现状 + 精确正负对照——干净 drive/device 路径可读；同段 ADS /
+  scp-like fail-closed；`x:repos/pw@host` 按路径展示（RFC 3986 userinfo 不允许 `/`，结构上吞不掉合法
+  userinfo）。
+
 ### Fixed（#313 settings 展示面 reason 轴 + 名字漏斗编码形态）
 
 - **名字漏斗 decode-chain fail-closed（#313）**：判据下沉到主漏斗 `redact_ledger_key`——**先**走既有
@@ -1121,13 +1134,11 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
   普通 `@`（`file:///home/alice@corp/repo.git`）与 Windows drive/device 路径值
   （`C:repos/alice@corp/x`、`\\?\C:\repos\alice@corp\x`）保持可读，路径内凭据 / scp-like 与同段 ADS
   歧义形态 fail-closed。
-- **边界（跟踪单 [`#329`](https://github.com/A2C-SMCP/python-sdk/issues/329)）**：
-  1. 共享原语 `sanitize_path_for_diagnostics` 的字面 marker 早退未改（其他调用方的三类边界保留）；
-  2. reason 轴 authority 内**仅**编码 `@`（username-only、无 `:`）的形态不判 userinfo（名字轴对 URL
-     形态整体 fail-closed）；
-  3. reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host` 会按路径
-     逐字展示（RFC 3986 userinfo 不允许分隔符，结构上吞不掉合法 userinfo）。
-  python 侧比 rust `redact_git_urls_in_text` 严（rust 无 decode-chain），展示差异随镜像单对齐。
+- **边界**：reason 的 Windows 路径分支按「字母 + `:` + 首个 `@` 前有分隔符」判定，`x:repos/pw@host`
+  会按路径逐字展示（RFC 3986 userinfo 不允许分隔符；[#329](https://github.com/A2C-SMCP/python-sdk/issues/329)
+  C1 精确测试/文档）。名字轴对 URL 形态（含 username-only 编码 authority）整体 fail-closed 属有意的
+  over-redaction（与 reason 轴 B1 统一）。python 侧比 rust `redact_git_urls_in_text` 严（rust 无
+  decode-chain），展示差异随镜像单对齐。
 
 ### Fixed（#310 CLI 展示面 markup 安全全量收口）
 

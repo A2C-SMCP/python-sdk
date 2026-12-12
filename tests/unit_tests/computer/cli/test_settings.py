@@ -628,6 +628,7 @@ def test_settings_commands_redact_encoded_read_roots_reason(
                 "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ",
                 "alice:my pw@corp",
                 "glpat-xxx%40host%3Apath",
+                "https://glpat-xxx%40host/repo",
                 str(tmp_path / "ok"),
             ]
         },
@@ -642,6 +643,6 @@ def test_settings_commands_redact_encoded_read_roots_reason(
 
     assert "alice%3A" not in err and "pw%40" not in err and "ｐｗ＠" not in err
     assert "alice:my" not in err and "pw@corp" not in err and "glpat" not in err
-    for index in range(4):
+    for index in range(5):
         assert f"readRoots[{index}]" in err
     assert "<redacted-git-source>" in err

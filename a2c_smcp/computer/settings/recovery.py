@@ -367,6 +367,10 @@ def _shown_has_userinfo(token: str, shown: str) -> bool:
             pass
         else:
             return False
+    # #329 B1：username-only 编码 authority（字面 userinfo 已被散文漏斗剥离）→ 与名字轴一致 fail-closed
+    # （username 位可能是 PAT；`https://glpat-xxx%40host/repo` 在 name 轴已整体占位）。
+    if _decode_chain_any(portless, lambda form: "@" in form):
+        return True
     if ":" not in portless and not _decode_chain_any(portless, lambda form: ":" in form):
         return False
     raw_rest = ""

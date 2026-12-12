@@ -369,6 +369,68 @@ def test_path_sanitizer_masks_windows_credential_segment() -> None:
     assert P("C:\\Users\\alice:PW@host\\repo") == "C:\\Users\\<redacted-source>\\repo"
 
 
+# ── #329 A1：共享原语早退分支的编码形态 fail-closed ─────────────────────────
+@pytest.mark.parametrize(
+    ("dirty", "secret"),
+    [
+        ("plugins/alice%3Apw%40host/repo", "pw%40"),
+        ("plugins/glpat-xxx%40host%3Apath/x", "glpat-xxx"),
+        ("plugins/ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ/x", "ｐｗ"),
+        ("plugins/alice%253Apw%2540host/repo", "pw"),
+    ],
+)
+def test_path_sanitizer_fails_closed_on_encoded_credential_shape(dirty: str, secret: str) -> None:
+    """#329 A1：无字面 ``@``/``?``/``#`` 时，解码链任一形态呈 userinfo / scp-like 即整值占位。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    out = P(dirty)
+    assert out == "<redacted-source>"
+    assert secret not in out
+
+
+@pytest.mark.parametrize("layers", [9, 10, 11])
+def test_path_sanitizer_deep_percent_layers(layers: int) -> None:
+    """#329 A1：9/10 层在解码链内；11 层轮数耗尽且仍有残留 ``%`` → fail-closed。"""
+    from urllib.parse import quote
+
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    enc = "alice:pw@host"
+    for _ in range(layers):
+        enc = quote(enc, safe="")
+    out = P(f"plugins/{enc}/repo")
+    assert out == "<redacted-source>"
+    assert "pw" not in out
+
+
+@pytest.mark.parametrize(
+    "clean",
+    [
+        "plugins/clean/repo",
+        "repo%40v1",  # 编码 @ 但无冒号 → 非 userinfo
+        "a%3Ab",  # 编码冒号但无 @
+        "100%25done",  # 编码 percent 但无凭据关系
+        "alice@corp",  # 路径语境普通 @
+        "C:/repos/alice@corp/x",  # 干净 Windows 路径（既有负对照）
+    ],
+)
+def test_path_sanitizer_keeps_clean_encoded_negatives(clean: str) -> None:
+    """#329 A1 负对照：无凭据形态的编码/普通路径逐字保留（防过度遮蔽）。"""
+    from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
+
+    assert P(clean) == clean
+
+
+def test_text_sanitizer_redacts_encoded_path_credentials() -> None:
+    """#329 A1 散文 sink：日志/异常散文里的编码路径 token 同样被占位，可读前缀保留。"""
+    from a2c_smcp.utils.git_url import sanitize_text_for_diagnostics as T
+
+    out = T("failed at plugins/alice%3Apw%40host/repo")
+    assert "pw%40" not in out and "alice%3A" not in out
+    assert out.startswith("failed at ")
+    assert "<redacted-source>" in out
+
+
 def test_path_sanitizer_escapes_lone_surrogate() -> None:
     from a2c_smcp.utils.git_url import sanitize_path_for_diagnostics as P
 

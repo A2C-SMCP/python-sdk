@@ -73,6 +73,21 @@ def test_read_marketplace_manifest_ok(tmp_path: Path) -> None:
     assert find_plugin_entry(out, "missing") is None
 
 
+def test_marketplace_manifest_error_redacts_encoded_credential_path(tmp_path: Path) -> None:
+    """#329 A1 真实 sink：manifest 错误消息里的路径经共享原语，编码凭据不随异常上屏。"""
+    import pytest
+
+    from a2c_smcp.computer.skills.manifest import PluginManifestError, read_marketplace_manifest
+
+    dirty = tmp_path / "alice%3Apw%40host"
+    with pytest.raises(PluginManifestError) as excinfo:
+        read_marketplace_manifest(dirty)
+
+    message = str(excinfo.value)
+    assert "alice%3A" not in message and "pw%40" not in message
+    assert "<redacted-source>" in message
+
+
 def test_read_marketplace_manifest_absent_raises(tmp_path: Path) -> None:
     with pytest.raises(PluginManifestError):
         read_marketplace_manifest(tmp_path)

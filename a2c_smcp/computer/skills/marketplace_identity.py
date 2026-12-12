@@ -225,6 +225,9 @@ def redact_ledger_key(key: object) -> str:
     if not isinstance(key, str):
         return REDACTED_GIT_SOURCE
     shown = diagnostic_url_for_display(key) if "://" in key else sanitize_segment_for_diagnostics(key)
+    # #329 A1：共享路径原语的整值 fail-closed 占位（`<redacted-source>`）与名字轴语义相同，统一字面。
+    if shown == "<redacted-source>":
+        return REDACTED_GIT_SOURCE
     if decode_chain_any(shown, has_credential_shape):
         return REDACTED_GIT_SOURCE
     return shown

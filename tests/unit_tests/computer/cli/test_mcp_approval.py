@@ -1076,7 +1076,12 @@ async def test_settings_error_lines_redact_encoded_readroots_and_plugin_key(
     _write_json(
         Path(env["XDG_CONFIG_HOME"]) / "a2c" / "settings.json",
         {
-            "readRoots": ["alice%3Apw%40host", "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ", "alice:my pw@corp"],
+            "readRoots": [
+                "alice%3Apw%40host",
+                "ａｌｉｃｅ：ｐｗ＠ｈｏｓｔ",
+                "alice:my pw@corp",
+                "https://glpat-xxx%40host/repo",
+            ],
             "enabledPlugins": {
                 "alice%3Apw%40mp": True,
                 "glpat-xxx%40host%3Apath": True,
@@ -1093,7 +1098,7 @@ async def test_settings_error_lines_redact_encoded_readroots_and_plugin_key(
     out = _no_ws(capsys.readouterr().out)
     assert "alice%3A" not in out and "pw%40" not in out and "ｐｗ＠" not in out
     assert "alice:my" not in out and "pw@corp" not in out and "glpat" not in out
-    assert "readRoots[0]" in out and "readRoots[1]" in out and "readRoots[2]" in out
+    assert "readRoots[0]" in out and "readRoots[1]" in out and "readRoots[2]" in out and "readRoots[3]" in out
     assert "enabledPlugins.<redacted-git-source>" in out
     assert "enabledPlugins.Bad_Name@mp" in out  # 干净非法键仍可定位
 

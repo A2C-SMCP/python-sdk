@@ -1129,6 +1129,8 @@ def test_marketplace_declaration_errors_redacts_encoded_reason() -> None:
             ("alice%3A", "pw%40"),
             "invalid path",
         ),
+        # #329 B1：username-only 编码 authority 与名字轴统一 fail-closed
+        ("malformed: https://glpat-xxx%40host/repo", ("glpat",), "malformed"),
     ],
 )
 def test_sanitize_settings_reason_fails_closed_per_token(
@@ -1156,6 +1158,26 @@ def test_sanitize_settings_reason_keeps_spaced_clean_path_readable() -> None:
     from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
 
     reason = "invalid path: POSIX path must be absolute: '/tmp/my docs/alice@corp/x'"
+    assert sanitize_settings_reason(reason) == reason
+
+
+def test_name_and_reason_both_redact_username_only_encoded_authority() -> None:
+    """#329 B1：`https://glpat-xxx%40host/repo` 在名字轴与 reason 轴都必须占位（口径统一）。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_marketplace_name, sanitize_settings_reason
+
+    value = "https://glpat-xxx%40host/repo"
+    assert sanitize_marketplace_name(value) == "<redacted-git-source>"
+    out = sanitize_settings_reason(f"malformed git url: {value}")
+    assert "glpat" not in out
+    assert "<redacted-git-source>" in out
+
+
+def test_sanitize_settings_reason_keeps_drive_relative_ambiguous_path_readable() -> None:
+    """#329 C1：`x:repos/pw@host` 按路径展示（RFC 3986 userinfo 不允许 `/`），不整值 fail-closed。"""
+    from a2c_smcp.computer.settings.recovery import sanitize_settings_reason
+
+    path = "x:repos/pw@host"
+    reason = f"invalid path: Windows path must be drive-absolute: {path!r}"
     assert sanitize_settings_reason(reason) == reason
 
 
@@ -1281,7 +1303,8 @@ def test_scp_like_detect_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sanitize_settings_reason(reason) == reason
     assert seen, "scp 判据必须被调用（正对照：调用路径被绕开时锁不得空转）"
     assert max(seen) >= len(long_big) - 5, "长路径段必须进入 scp 判据（路径分支预检被绕开即转红）"
-    assert sum(seen) <= 2 * len(long_big)
+    # 共享原语早退分支（#329 A1）会再走一遍 scp 判据 → 线性常数扩大为 4；后缀切片仍为 ~n²/2。
+    assert sum(seen) <= 4 * len(long_big)
 
 
 def test_sanitize_settings_reason_redacts_credential_device_path() -> None:
