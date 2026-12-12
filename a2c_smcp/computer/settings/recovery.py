@@ -462,7 +462,11 @@ def sanitize_source_path(path: str) -> str:
     body = path[len(prefix):]
     if _decode_chain_has_userinfo(body, strip_windows_prefixes=True):
         return REDACTED_GIT_SOURCE
-    return prefix + sanitize_path_for_diagnostics(scrub_diagnostic_chars(body))
+    safe = sanitize_path_for_diagnostics(scrub_diagnostic_chars(body))
+    # #329：共享原语整值 fail-closed 时不得再拼回 device 前缀（否则 `\\?\<redacted-git-source>` 失真）。
+    if safe == REDACTED_GIT_SOURCE:
+        return REDACTED_GIT_SOURCE
+    return prefix + safe
 
 
 def sanitized_marketplace_error(error: SettingsValidationError) -> MarketplaceDeclarationError | None:

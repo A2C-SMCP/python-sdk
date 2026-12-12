@@ -42,6 +42,8 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 # 无法安全呈现时的统一占位符（与 rust 逐字节一致）/ Placeholder literal shared with rust.
 REDACTED_GIT_SOURCE = "<redacted-git-source>"
+# 路径轴**段级**掩码占位（保留路径结构）；整值 fail-closed 用 ``REDACTED_GIT_SOURCE``（#329）。
+REDACTED_SOURCE_SEGMENT = "<redacted-source>"
 
 # 允许展示的 scheme（与 rust ``git_url_for_display`` 白名单一致）/ Supported schemes.
 _SUPPORTED_SCHEMES = frozenset({"ssh", "git", "http", "https", "file"})
@@ -423,13 +425,33 @@ def redact_git_urls_in_text(text: str) -> str:
 # （OSC 52 改写剪贴板）与日志行伪造的根源；Cf（方向覆盖等）与 rust 口径一致不处理。
 _UNSAFE_CHAR_CATEGORIES = frozenset({"Cc", "Cs"})
 
-# userinfo 形态片段：`user:secret@`（要求 `@` 前存在 `:`，避免误伤 `alice@corp` 这类合法路径名）。
-# #263 复审：PAT / username-only 的 `TOKEN@host` 也是凭据——**但只在 URL 语境下**（路径里出现 scheme 残形
-# `:/` 或 `://`）才遮蔽，否则 `alice@corp` 这类合法文件名会被误伤。percent-encoded 冒号（`alice%3Apw@`）
-# 先 decode 再判定。
-_USERINFO_SEGMENT_RE = re.compile(r"[^\s/\\:@]+:[^\s/\\@]+@")
 # scheme 段尾（`x=https:` / `ssh:`）：要求 scheme 名 ≥2 字符，避免把 Windows 盘符 `C:` 当 scheme。
 _SCHEME_TAIL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:$")
+
+
+def _has_segment_credential_shape(form: str) -> bool:
+    """单个路径段（某一解码形态）是否呈 userinfo / scp-like 凭据（#329）。路径语境剥 Windows 盘符。"""
+    return has_userinfo_shape(form, strip_windows_prefixes=True) or has_scp_like_source(form)
+
+
+def _has_path_credential_shape(form: str) -> bool:
+    """
+    整条路径（某一解码形态）是否呈凭据（#329 A1）/ Credential-shaped path form.
+
+    URL 先按 ``://`` 拆 **authority** 与 path/rest 再判——scheme 冒号不是 userinfo 分隔符
+    （``skill://srv/skills/team%40corp/SKILL.md``、``file:///home/alice@corp/...`` 不得误遮）；
+    非 URL 逐段判（盘符冒号由 ``strip_windows_prefixes=True`` 剥除，``C:\\repos\\file%40x`` 保持可读）。
+    """
+    if "://" in form:
+        _, remainder = form.split("://", 1)
+        cut = len(remainder)
+        for marker in ("/", "?", "#"):
+            pos = remainder.find(marker)
+            if 0 <= pos < cut:
+                cut = pos
+        authority, rest = remainder[:cut], remainder[cut:]
+        return _has_segment_credential_shape(authority) or _has_segment_credential_shape(rest)
+    return _has_segment_credential_shape(form)
 
 
 def escape_unsafe_chars(text: str, *, json_safe: bool = False) -> str:
@@ -455,11 +477,13 @@ def _is_credential_segment(segment: str, *, authority_context: bool) -> bool:
     """
     段是否携带凭据 / Whether a path segment carries credentials.
 
-    判定（#263 四轮）：percent-decode 后命中 ``user:secret@``；或该段处于 URL **authority** 位置（紧跟
-    scheme 残形段，如 ``x=https:``）且含 ``@``——PAT / username-only 的 ``TOKEN@host`` 也算凭据，
-    而路径里的普通 ``@``（``file:///home/alice@corp/repo.git``、``repo@2.git``）保留。
+    判定（#329 起）：任一 ``percent-decode → NFKC`` 形态命中 userinfo（``user:secret@``）或 scp-like
+    （``user@host:path``，含 user 位 PAT）；控制字符邻接 / 段内空白 / 全角冒号等混合形态同样覆盖。
+    或该段处于 URL **authority** 位置（紧跟 scheme 残形段，如 ``x=https:``）且含 ``@``——PAT /
+    username-only 的 ``TOKEN@host`` 也算凭据，而路径里的普通 ``@``（``file:///home/alice@corp/repo.git``、
+    ``repo@2.git``）保留。
     """
-    if _USERINFO_SEGMENT_RE.search(unquote(segment)) is not None:
+    if decode_chain_any(segment, _has_segment_credential_shape):
         return True
     return authority_context and "@" in segment
 
@@ -482,11 +506,16 @@ def sanitize_path_for_diagnostics(path: str) -> str:
     合法 kebab / 普通路径（含 ``alice@corp``、Windows 路径）逐字保留。
     """
     escaped = escape_unsafe_chars(path)
+    if escaped != path and decode_chain_any(escaped, _has_path_credential_shape):
+        # 控制字符转义会引入 `\` 并被当成段边界（`alice:pw\x01@host`）→ 段判据会被拆开；
+        # 转义后先整值判一次，命中即整值占位（不保留结构，优先不泄漏）。
+        return REDACTED_GIT_SOURCE
     if not any(marker in escaped for marker in ("@", "?", "#")):
         # #329 A1：字面 marker 缺失不等于安全——percent / NFKC / 多层编码可能在任一解码形态现形
-        # （userinfo / scp-like / 轮数耗尽仍残留 `%`）。整值 fail-closed，与段掩码的 `<redacted-source>` 同形。
-        if decode_chain_any(escaped, has_credential_shape):
-            return "<redacted-source>"
+        # （userinfo / scp-like / 轮数耗尽仍残留 `%`）。整值 fail-closed（路径语境谓词避免 drive/URI
+        # 结构冒号误判）；整值占位统一为 `REDACTED_GIT_SOURCE`。
+        if decode_chain_any(escaped, _has_path_credential_shape):
+            return REDACTED_GIT_SOURCE
         return escaped
     parts = re.split(r"([/\\])", escaped)
     out: list[str] = []
@@ -498,7 +527,7 @@ def sanitize_path_for_diagnostics(path: str) -> str:
             continue
         if tail_masked:
             if part:
-                out.append("<redacted-source>")
+                out.append(REDACTED_SOURCE_SEGMENT)
             continue
         if not part:
             out.append(part)
@@ -506,12 +535,12 @@ def sanitize_path_for_diagnostics(path: str) -> str:
         cut = min((pos for pos in (part.find("?"), part.find("#")) if pos >= 0), default=-1)
         head = part[:cut] if cut >= 0 else part
         if _is_credential_segment(head, authority_context=authority_next):
-            out.append("<redacted-source>")
+            out.append(REDACTED_SOURCE_SEGMENT)
             tail_masked = cut >= 0
             authority_next = False
             continue
         if cut >= 0:
-            out.append(head + "<redacted-source>")
+            out.append(head + REDACTED_SOURCE_SEGMENT)
             tail_masked = True
             authority_next = False
             continue

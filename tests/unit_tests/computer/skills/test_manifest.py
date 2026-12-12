@@ -85,7 +85,7 @@ def test_marketplace_manifest_error_redacts_encoded_credential_path(tmp_path: Pa
 
     message = str(excinfo.value)
     assert "alice%3A" not in message and "pw%40" not in message
-    assert "<redacted-source>" in message
+    assert "<redacted-git-source>" in message
 
 
 def test_read_marketplace_manifest_absent_raises(tmp_path: Path) -> None:

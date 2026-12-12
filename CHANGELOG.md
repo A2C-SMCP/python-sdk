@@ -1102,11 +1102,18 @@ and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) version
 
 ### Fixed（#329 #313 边界硬化：共享原语早退 / username-only / drive 歧义）
 
-- **共享原语早退分支（#329 A1）**：`sanitize_path_for_diagnostics` 在无字面 `@`/`?`/`#` 时，对
-  `escape_unsafe_chars` 后的整值跑 `decode_chain_any(has_credential_shape)`（percent-decode → NFKC、
-  userinfo **或** scp-like、轮数耗尽且残留 `%` fail-closed）；命中返回整值 `<redacted-source>`。
-  staging / validator / manifest / migration / validate 等**全部调用方**一次覆盖；`repo%40v1` /
-  `a%3Ab` / `100%25done` / 普通 `@` path / 干净 Windows 路径等负对照保持可读。
+- **共享原语编码形态 fail-closed（#329 A1）**：
+  - 无字面 `@`/`?`/`#` 时对 `escape` 后整值跑 `decode_chain_any(_has_path_credential_shape)`
+    （percent → NFKC、userinfo / scp-like、轮数耗尽 fail-closed）；路径语境按 URL **authority/rest**
+    拆分并剥 Windows 盘符，避免 `skill://srv/skills/team%40corp/SKILL.md`、`C:\repos\file%40x`、
+    `C:\repos\会议＠北京` 等干净值误遮。命中整值 `<redacted-git-source>`。
+  - 带字面 marker 的段级判据升级为 decode-chain（`_has_segment_credential_shape`）：全角冒号
+    （`ａｌｉｃｅ：ｐｗ@host`）、段内空白（`alice:my pw@host`）、字面 scp-like 段
+    （`glpat-xxx@host:path`）均段级掩码；控制字符转义引入 `\` 段边界时先整值复核（命中整值占位）。
+  - `REDACTED_SOURCE_SEGMENT` 常量用于段掩码；整值统一 `REDACTED_GIT_SOURCE`
+    （`sanitize_source_path` 不再给整值占位拼 device 前缀；名字轴归一同步）。
+  - staging / validator / manifest / migration / validate 等**全部调用方**一次覆盖；`repo%40v1` /
+    `a%3Ab` / `100%25done` / 普通 `@` path / 干净 drive/URI 等负对照保持可读。
 - **reason 轴 username-only 编码 authority（#329 B1）**：URL authority 解码后含 `@`（字面 userinfo 已被
   散文漏斗剥离）→ 整 token 占位；`https://glpat-xxx%40host/repo` 在名字轴与 reason 轴**同值均占位**。
 - **drive 歧义（#329 C1）**：保留现状 + 精确正负对照——干净 drive/device 路径可读；同段 ADS /

@@ -58,8 +58,8 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 GIT_URL,
-                """        if decode_chain_any(escaped, has_credential_shape):
-            return "<redacted-source>"
+                """        if decode_chain_any(escaped, _has_path_credential_shape):
+            return REDACTED_GIT_SOURCE
         return escaped""",
                 "        return escaped",
             ),
@@ -74,11 +74,14 @@ MUTATIONS: tuple[Mutation, ...] = (
         (
             (
                 GIT_URL,
-                "        if decode_chain_any(escaped, has_credential_shape):",
-                "        if decode_chain_any(escaped, has_userinfo_shape):",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=True) or has_scp_like_source(form)",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=True)",
             ),
         ),
-        (T_GIT + "::test_path_sanitizer_fails_closed_on_encoded_credential_shape",),
+        (
+            T_GIT + "::test_path_sanitizer_fails_closed_on_encoded_credential_shape",
+            T_GIT + "::test_path_sanitizer_masks_mixed_marker_credentials",
+        ),
     ),
     Mutation(
         "M3 A1 判据去 NFKC（全角形态漏判）",
@@ -89,7 +92,10 @@ MUTATIONS: tuple[Mutation, ...] = (
                 "        decoded = unquote(current)",
             ),
         ),
-        (T_GIT + "::test_path_sanitizer_fails_closed_on_encoded_credential_shape",),
+        (
+            T_GIT + "::test_path_sanitizer_fails_closed_on_encoded_credential_shape",
+            T_GIT + "::test_path_sanitizer_masks_mixed_marker_credentials",
+        ),
     ),
     Mutation(
         "M4 去 B1 username-only 编码 authority 复核（两轴口径分叉）",
@@ -118,6 +124,43 @@ MUTATIONS: tuple[Mutation, ...] = (
             ),
         ),
         (T_REC + "::test_sanitize_settings_reason_fails_closed_per_token",),
+    ),
+    Mutation(
+        "M6 段级判据去 decode-chain（混合形态漏判）",
+        (
+            (
+                GIT_URL,
+                "    if decode_chain_any(segment, _has_segment_credential_shape):",
+                "    if _has_segment_credential_shape(segment):",
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_masks_mixed_marker_credentials",),
+    ),
+    Mutation(
+        "M7 去控制字符整值复核（转义引入段边界后漏判）",
+        (
+            (
+                GIT_URL,
+                """    if escaped != path and decode_chain_any(escaped, _has_path_credential_shape):
+        # 控制字符转义会引入 `\\` 并被当成段边界（`alice:pw\\x01@host`）→ 段判据会被拆开；
+        # 转义后先整值判一次，命中即整值占位（不保留结构，优先不泄漏）。
+        return REDACTED_GIT_SOURCE
+""",
+                "",
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_masks_mixed_marker_credentials",),
+    ),
+    Mutation(
+        "M8 路径语境不剥盘符（干净编码 drive 误遮）",
+        (
+            (
+                GIT_URL,
+                "    return _has_segment_credential_shape(form)",
+                "    return has_userinfo_shape(form, strip_windows_prefixes=False) or has_scp_like_source(form)",
+            ),
+        ),
+        (T_GIT + "::test_path_sanitizer_keeps_clean_encoded_drive_and_uri",),
     ),
 )
 
